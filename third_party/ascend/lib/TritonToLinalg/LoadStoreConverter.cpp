@@ -295,6 +295,83 @@ void LoadConverter::fillTensorWithOtherForMaskScenario(
                 UnitAttr::get(rewriter.getContext()));
 }
 
+// [TENSOR-FILL-1D] Copy-first + tensor-space padding fill. The subview copy
+// (valid prefix) has already been emitted into localMem. Fill ONLY the
+// padding tail [valid, padded) in tensor space:
+//   %t   = bufferization.to_tensor %localMem
+//   %out = scf.if %valid < %padded -> tensor<P x T> {
+//     %tail = arith.subi %padded, %valid
+//     %sl   = tensor.extract_slice %t[%valid][%tail][1]
+//     %f    = linalg.fill ins(%other) outs(%sl)
+//     %r    = tensor.insert_slice %f into %t[%valid][%tail][1]
+//     scf.yield %r
+//   } {hivm.unlikely_condition} { scf.yield %t }
+// The fill must stay in tensor space: a memref subview fill at the dynamic
+// offset %valid would lower to an unaligned UB access (device error 340),
+// while extract/insert go through the bufferizer's materialize path, the
+// same mechanism masked stores already use.
+LogicalResult LoadConverter::toTensorAndReplaceWithTensorFill(
+    triton::LoadOp &op, RankedTensorType &tensorType, Value localMem,
+    Value other, ArrayRef<OpFoldResult> maskDim,
+    bool mayImplicitTransposeWithLastAxis, const Location &loc,
+    ConversionPatternRewriter &rewriter) const {
+  const int64_t padded = tensorType.getShape().back();
+
+  Value validVal;
+  if (isa<Attribute>(maskDim.back())) {
+    validVal = rewriter.create<arith::ConstantOp>(
+        loc, cast<IntegerAttr>(cast<Attribute>(maskDim.back())));
+  } else {
+    validVal = cast<Value>(maskDim.back());
+  }
+  if (!validVal.getType().isIndex())
+    validVal = rewriter.create<arith::IndexCastOp>(
+        loc, rewriter.getIndexType(), validVal);
+  Value paddedVal =
+      rewriter.create<arith::ConstantOp>(loc, rewriter.getIndexAttr(padded));
+  Value needFill = rewriter.create<arith::CmpIOp>(
+      loc, arith::CmpIPredicate::slt, validVal, paddedVal);
+
+  Value t = rewriter.create<bufferization::ToTensorOp>(loc, tensorType,
+                                                       localMem, true, true);
+
+  auto ifOp = rewriter.create<scf::IfOp>(loc, TypeRange{tensorType}, needFill,
+                                        /*withElseRegion=*/true, true);
+  {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
+    // padding region: offset = validVal, size = padded - validVal
+    Value tailSz = rewriter.create<arith::SubIOp>(loc, paddedVal, validVal);
+    SmallVector<OpFoldResult> padOffs{validVal};
+    SmallVector<OpFoldResult> padSizes{tailSz};
+    SmallVector<OpFoldResult> padStrides{rewriter.getIndexAttr(1)};
+    auto sl = rewriter.create<tensor::ExtractSliceOp>(loc, t, padOffs,
+                                                      padSizes, padStrides);
+    auto filled = rewriter.create<linalg::FillOp>(loc, ValueRange{other},
+                                                  ValueRange{sl.getResult()});
+    auto ins = rewriter.create<tensor::InsertSliceOp>(
+        loc, filled.getResult(0), t, padOffs, padSizes, padStrides);
+    rewriter.create<scf::YieldOp>(loc, ins.getResult());
+  }
+  {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(&ifOp.getElseRegion().front());
+    rewriter.create<scf::YieldOp>(loc, t);
+  }
+  ifOp->setAttr("hivm.unlikely_condition",
+                rewriter.getUnitAttr());
+
+  propagateWasBoolToInt8Attr(op.getOperation(), ifOp.getOperation(), rewriter);
+
+  if (mayImplicitTransposeWithLastAxis) {
+    auto markOp = rewriter.create<annotation::MarkOp>(loc, ifOp.getResult(0));
+    markOp->setAttr(MayImplicitTransposeWithLastAxisTAG,
+                    UnitAttr::get(rewriter.getContext()));
+  }
+  rewriter.replaceOp(op, ifOp.getResult(0));
+  return success();
+}
+
 LoadConverter::LoadConverter(MLIRContext *context)
     : OpConversionPattern<triton::LoadOp>(context) {}
 
@@ -731,12 +808,29 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
   }
 
   Value tensorOtherBase;
+  Value deferredTensorFillOther; // [TENSOR-FILL-1D] padding-only fill, post-copy
   if (other) {
     auto scalarOther =
         mlir::ConverterUtils::getScalarValue(other, loc, rewriter);
     if (scalarOther) {
-      fillTensorWithOtherForMaskScenario(scalarOther, allocOp, mstate.dims,
-                                         rewriter);
+      // [TENSOR-FILL-1D] TRITON_TENSOR_FILL=1: skip the pre-copy whole-buffer
+      // fill and defer a tensor-space padding-only fill to AFTER the copy
+      // (offset=valid, size=padded-valid). 1D tail-mask only: rank 1, static
+      // buffer, offset 0. Everything else keeps the legacy lowering.
+      const bool forceTensorFill = [] {
+        const char *e = std::getenv("TRITON_TENSOR_FILL");
+        return e && e[0] == '1';
+      }();
+      auto allocDefOp = allocOp.getDefiningOp<memref::AllocOp>();
+      if (forceTensorFill && allocDefOp && mstate.getRank() == 1 &&
+          isConstantIntValue(mstate.offsets.back(), 0) &&
+          cast<MemRefType>(allocDefOp.getType()).hasStaticShape() &&
+          cast<MemRefType>(allocDefOp.getType()).getRank() == 1) {
+        deferredTensorFillOther = scalarOther;
+      } else {
+        fillTensorWithOtherForMaskScenario(scalarOther, allocOp, mstate.dims,
+                                           rewriter);
+      }
     } else if (isa<RankedTensorType>(other.getType())) {
       tensorOtherBase = other;
     } else {
@@ -800,6 +894,11 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
   }
 
   if (!tensorOtherBase) {
+    if (deferredTensorFillOther) {
+      return this->toTensorAndReplaceWithTensorFill(
+          op, tensorType, allocOp, deferredTensorFillOther, mstate.dims,
+          mayImplicitTransposeWithLastAxis, loc, rewriter);
+    }
     return this->toTensorAndReplace(op, tensorType, allocOp,
                                     mayImplicitTransposeWithLastAxis, loc,
                                     rewriter);
