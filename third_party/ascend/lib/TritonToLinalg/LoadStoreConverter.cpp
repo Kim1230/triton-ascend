@@ -300,6 +300,19 @@ LogicalResult scalarizeIndirectAccesses(ModuleOp module) {
 // [TENSOR-FILL] Eligible when the padding is a single trailing rectangle on
 // the last dim (offset 0): any other pad shape (L-shaped, head/middle) stays
 // on the legacy whole-buffer fill.
+// [STATIC-UNALIGNED-DEFER] 2026-12-10: opt-in to route rank-1 static
+// unaligned masks through the v5 3-segment deferred path (see the [CI-SAFE]
+// comment at the branch-2 gate). Default off: the deferred tail fill
+// requires bisheng_lm5 GSS claiming; the stock CI NPUIR does not claim the
+// deferred writers (device-verified 12-05/07).
+static bool staticUnalignedDeferEnabled() {
+  static const bool enabled = [] {
+    const char *e = std::getenv("TRITON_ASCEND_STATIC_UNALIGNED_DEFER");
+    return e && e[0] == '1';
+  }();
+  return enabled;
+}
+
 static bool tensorFillEligible(MemRefType bufTy, ArrayRef<OpFoldResult> maskDim) {
   if (!bufTy || !bufTy.hasStaticShape())
     return false;
@@ -313,6 +326,21 @@ static bool tensorFillEligible(MemRefType bufTy, ArrayRef<OpFoldResult> maskDim)
   if (!isConstantIntValue(maskDim.back(), 0) &&
       !getConstantIntValue(maskDim.back()).has_value())
     return false; // runtime valid is fine; static offset 0 required on others
+  // [CI-SAFE-TF] 2026-12-10: a static last-dim must be 32B-aligned for the
+  // tensor-space fill. toTensorAndReplaceWithTensorFill hand-builds the
+  // slice type (slType) and crashes the TritonToLinalg pipeline on static
+  // unaligned constants (lng fwd D=1199: "expected type to be
+  // 'tensor<?xf16>' ... size mismatch"), and its [0, valid) slice geometry
+  // fills the wrong region. Route static-unaligned masks to the legacy
+  // whole-buffer fill.
+  if (auto c = getConstantIntValue(maskDim.back())) {
+    unsigned bits = bufTy.getElementType().getIntOrFloatBitWidth();
+    if (bits >= 8 && bits % 8 == 0) {
+      int64_t elemsPer32B = 32 / (bits / 8);
+      if (*c % elemsPer32B != 0)
+        return false;
+    }
+  }
   return true;
 }
 
@@ -1566,7 +1594,15 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
               // unrolled head VF writes nothing while the looped main-tail
               // VF does). The 3-segment form stays dormant until the NPUIR
               // side ships in the CI compiler.
-              tailFillEligible = false;
+              // [STATIC-UNALIGNED-DEFER] 2026-12-10: env-gated opt-in
+              // (rank-1 only): route static-unaligned masks through the v5
+              // deferred path — tensor head (builder-inferred types) +
+              // tagged tail. staticUnaligned stays FALSE so the head-early
+              // path stays dormant and the head is emitted exactly once by
+              // toTensorAndReplaceWithHeadTensorFill. Default off: stock CI
+              // NPUIR does not claim the deferred fill writers.
+              tailFillEligible = staticUnalignedDeferEnabled() &&
+                                 bufTy.getRank() == 1;
               (void)tailFillHasNoMainTail(
                   *getConstantIntValue(mstate.dims.back()),
                   bufTy.getShape().back(),
