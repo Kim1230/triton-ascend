@@ -813,16 +813,13 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
     auto scalarOther =
         mlir::ConverterUtils::getScalarValue(other, loc, rewriter);
     if (scalarOther) {
-      // [TENSOR-FILL-1D] TRITON_TENSOR_FILL=1: skip the pre-copy whole-buffer
-      // fill and defer a tensor-space padding-only fill to AFTER the copy
-      // (offset=valid, size=padded-valid). 1D tail-mask only: rank 1, static
-      // buffer, offset 0. Everything else keeps the legacy lowering.
-      const bool forceTensorFill = [] {
-        const char *e = std::getenv("TRITON_TENSOR_FILL");
-        return e && e[0] == '1';
-      }();
+      // [TENSOR-FILL-1D] (switch removed 2026-12-11: always-on) Skip the
+      // pre-copy whole-buffer fill and defer a tensor-space padding-only
+      // fill to AFTER the copy (offset=valid, size=padded-valid).
+      // 1D tail-mask only: rank 1, static buffer, offset 0.
+      // Everything else keeps the legacy lowering.
       auto allocDefOp = allocOp.getDefiningOp<memref::AllocOp>();
-      if (forceTensorFill && allocDefOp && mstate.getRank() == 1 &&
+      if (allocDefOp && mstate.getRank() == 1 &&
           isConstantIntValue(mstate.offsets.back(), 0) &&
           cast<MemRefType>(allocDefOp.getType()).hasStaticShape() &&
           cast<MemRefType>(allocDefOp.getType()).getRank() == 1) {
