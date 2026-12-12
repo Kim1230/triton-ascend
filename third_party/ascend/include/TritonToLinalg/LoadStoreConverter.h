@@ -108,6 +108,11 @@ private:
                                    bool mayImplicitTransposeWithLastAxis,
                                    const Location &loc,
                                    ConversionPatternRewriter &rewriter) const;
+  LogicalResult toTensorAndReplaceWithTensorFill(
+      triton::LoadOp &op, RankedTensorType &tensorType, Value localMem,
+      Value other, ArrayRef<OpFoldResult> maskDim,
+      bool mayImplicitTransposeWithLastAxis, const Location &loc,
+      ConversionPatternRewriter &rewriter) const;
 
   LogicalResult checkModifiedByAddPtrConverter(triton::LoadOp &op) const;
 
