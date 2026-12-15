@@ -326,6 +326,10 @@ static bool tensorFillEligible(MemRefType bufTy, ArrayRef<OpFoldResult> maskDim)
   if (!isConstantIntValue(maskDim.back(), 0) &&
       !getConstantIntValue(maskDim.back()).has_value())
     return false; // runtime valid is fine; static offset 0 required on others
+  if (auto c = getConstantIntValue(maskDim.back())) {
+    if (*c >= bufTy.getShape().back())
+      return false;
+  }
   // [CI-SAFE-TF] 2026-12-10: a static last-dim must be 32B-aligned for the
   // tensor-space fill. toTensorAndReplaceWithTensorFill hand-builds the
   // slice type (slType) and crashes the TritonToLinalg pipeline on static
