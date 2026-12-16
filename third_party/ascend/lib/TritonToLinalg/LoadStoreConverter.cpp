@@ -756,13 +756,14 @@ static bool dynamicTailFillEligible(Value localMem) {
   auto memRefType = dyn_cast<MemRefType>(localMem.getType());
   if (!memRefType)
     return false;
-  // [RANK2] A 2D masked load (rows x cols, cols prefix < n_cols) defers the
-  // fill on its last dim only; the row dim stays whole and may be dynamic
-  // (e.g. n_rows runtime). Require the LAST dim static + aligned.
-  if (memRefType.getRank() == 2) {
-    if (memRefType.getShape().back() == ShapedType::kDynamic)
-      return false;
-  } else if (memRefType.getRank() != 1 || !memRefType.hasStaticShape()) {
+  // [DISABLE-RANK2] 2026-12-16: rank-2 (2D) deferred tail fill is DISABLED.
+  // In blocked/multi-load 2D kernels the emitter generates a per-row fill
+  // loop (scf.for over rows, subview + linalg.fill per row) whose startup
+  // cost (rows x blocks x loads) exceeds the double-write savings; compare
+  // the single whole-buffer fill emitted for legacy. See
+  // TAIL_FILL_COMPARE_FULL.md section 9. Rank-1 only from now on; 2D
+  // optimization is under development separately.
+  if (memRefType.getRank() != 1 || !memRefType.hasStaticShape()) {
     return false;
   }
   auto elemTy = memRefType.getElementType();
