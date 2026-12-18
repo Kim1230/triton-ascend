@@ -654,32 +654,6 @@ static int64_t tailFillStaticValidBytes(MemRefType bufTy,
   return bytes;
 }
 
-// [TAIL-FILL] Cross-layer contract with GraphSyncSolver: the copy and the tail
-// fill of the same buffer are complementary by construction, so tag them with
-// a shared group id. The sync solver can then prove the two write ranges are
-// disjoint even when their bounds are runtime values.
-static constexpr const char *kTailFillGroupAttr = "hivm.tail_fill_group";
-static constexpr const char *kPrefixCopyAttr = "hivm.prefix_copy";
-static constexpr const char *kTailFillAttr = "hivm.tail_fill";
-static constexpr const char *kTailFillScopeAttr = "hivm.tail_fill_scope";
-static constexpr const char *kTailFillGroupCounter =
-    "hivm.tail_fill_group_counter";
-
-// Group ids only need to be unique per compilation unit; keep the counter on
-// the root operation so it survives without extra pass state.
-static int64_t nextTailFillGroup(Operation *anchor) {
-  Operation *top = anchor;
-  while (top->getParentOp())
-    top = top->getParentOp();
-  int64_t id = 0;
-  if (auto attr = top->getAttrOfType<IntegerAttr>(kTailFillGroupCounter))
-    id = attr.getInt();
-  top->setAttr(
-      kTailFillGroupCounter,
-      IntegerAttr::get(IntegerType::get(anchor->getContext(), 64), id + 1));
-  return id;
-}
-
 // [TAIL-FILL] Fill only the pad complement of a prefix-masked buffer,
 // generalized to rank-N. For each dim k where valid_k < padded_k, emit one
 // strip fill: dims < k keep their valid length, dim k covers
@@ -827,8 +801,7 @@ static bool tailFillHasNoMainTail(int64_t valid, int64_t padded, unsigned elemBi
 // validVal) overlap is harmless because the following copy overwrites it.
 static void emitStaticHeadEarly(OpBuilder &b, Location loc, Value other,
                                 Value localMem, Value validVal,
-                                int64_t padded, unsigned elemBits,
-                                int64_t group) {
+                                int64_t padded, unsigned elemBits) {
   const int64_t K = static_cast<int64_t>((32 * 8) / elemBits);
   // H = vector width in elements (256B). bf16/f16 -> 128, f32/i32 -> 64.
   const int64_t H = static_cast<int64_t>(256 * 8 / elemBits);
@@ -870,8 +843,6 @@ static void emitStaticHeadEarly(OpBuilder &b, Location loc, Value other,
         ArrayRef<OpFoldResult>{b.getIndexAttr(alignDownV)},
         ArrayRef<OpFoldResult>{b.getIndexAttr(headSizeV)},
         ArrayRef<OpFoldResult>{b.getIndexAttr(1)});
-    if (group >= 0)
-      headView->setAttr(kTailFillGroupAttr, b.getI64IntegerAttr(group));
     b.create<linalg::FillOp>(loc, ValueRange{other},
                              ValueRange{headView.getResult()});
   } else {
@@ -884,8 +855,6 @@ static void emitStaticHeadEarly(OpBuilder &b, Location loc, Value other,
         loc, localMem, ArrayRef<OpFoldResult>{alignDown},
         ArrayRef<OpFoldResult>{headSize},
         ArrayRef<OpFoldResult>{b.getIndexAttr(1)});
-    if (group >= 0)
-      headView->setAttr(kTailFillGroupAttr, b.getI64IntegerAttr(group));
     b.create<linalg::FillOp>(loc, ValueRange{other},
                              ValueRange{headView.getResult()});
   }
@@ -896,7 +865,7 @@ static void emitStaticHeadEarly(OpBuilder &b, Location loc, Value other,
 static void emitDynamicTailSegments(OpBuilder &b, Location loc, Value other,
                                     Value localMem, Value validVal,
                                     int64_t padded, unsigned elemBits,
-                                    int64_t group, bool skipHead = false,
+                                    bool skipHead = false,
                                     Value rowSize = nullptr) {
   const int64_t K = static_cast<int64_t>((32 * 8) / elemBits);
   Value paddedVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(padded));
@@ -951,8 +920,6 @@ static void emitDynamicTailSegments(OpBuilder &b, Location loc, Value other,
             ArrayRef<OpFoldResult>{iv, colOff},
             ArrayRef<OpFoldResult>{oneIdx, colSize},
             ArrayRef<OpFoldResult>{b.getIndexAttr(1), b.getIndexAttr(1)});
-        if (group >= 0)
-          sv->setAttr(kTailFillGroupAttr, b.getI64IntegerAttr(group));
         b.create<linalg::FillOp>(loc, ValueRange{other},
                                  ValueRange{sv.getResult()});
       }
@@ -962,8 +929,6 @@ static void emitDynamicTailSegments(OpBuilder &b, Location loc, Value other,
         loc, localMem, ArrayRef<OpFoldResult>{colOff},
         ArrayRef<OpFoldResult>{colSize},
         ArrayRef<OpFoldResult>{b.getIndexAttr(1)});
-    if (group >= 0)
-      sv->setAttr(kTailFillGroupAttr, b.getI64IntegerAttr(group));
     b.create<linalg::FillOp>(loc, ValueRange{other},
                              ValueRange{sv.getResult()});
   };
@@ -979,8 +944,7 @@ static void emitDynamicTailSegments(OpBuilder &b, Location loc, Value other,
 
 static void fillTailWithOtherDynamicScenario(
     Value other, Value localMem, ArrayRef<OpFoldResult> maskDim,
-    ConversionPatternRewriter &rewriter, int64_t group,
-    bool skipHead = false) {
+    ConversionPatternRewriter &rewriter, bool skipHead = false) {
   auto loc = localMem.getLoc();
   auto memRefType = cast<MemRefType>(localMem.getType());
   const int64_t padded = memRefType.getShape().back();
@@ -1004,8 +968,6 @@ static void fillTailWithOtherDynamicScenario(
   Value needFill = rewriter.create<arith::CmpIOp>(
       loc, arith::CmpIPredicate::slt, validVal, paddedVal);
   auto ifOp = rewriter.create<scf::IfOp>(loc, needFill);
-  if (group >= 0)
-    ifOp->setAttr(kTailFillScopeAttr, rewriter.getUnitAttr());
   {
     OpBuilder::InsertionGuard guard(rewriter);
     rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
@@ -1022,7 +984,7 @@ static void fillTailWithOtherDynamicScenario(
             loc, rewriter.getIndexType(), rowSize);
     }
     emitDynamicTailSegments(rewriter, loc, other, localMem, validVal, padded,
-                            elemBits, group, skipHead, rowSize);
+                            elemBits, skipHead, rowSize);
   }
 }
 // Masked load whose `other` is a non-scalar tensor.
@@ -1495,7 +1457,6 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
                                 // aligned base so the NPUIR vectorizer keeps
                                 // a real vector store instead of folding the
                                 // predicate to a NOP.
-  int64_t tailFillGroup = -1;   // [TAIL-FILL] contract id, -1 = untagged
   if (other) {
     auto scalarOther =
         mlir::ConverterUtils::getScalarValue(other, loc, rewriter);
@@ -1631,8 +1592,6 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
               staticUnaligned = true;
               tailFillEligible = true;
             }
-            Operation *allocDef = allocOp.getDefiningOp();
-            tailFillGroup = allocDef ? nextTailFillGroup(allocDef) : -1;
           } else if (allZeroOffset && shapeOk && rankOk && !allFull &&
                      !deinterleaveCandidate && staticCostOk &&
                      !bf16ReductionConsumed &&
@@ -1644,8 +1603,6 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
             // the whole-buffer fill guarded by scf.if.
             dynamicTailFill = true;
             tailFillEligible = true;
-            Operation *allocDef = allocOp.getDefiningOp();
-            tailFillGroup = allocDef ? nextTailFillGroup(allocDef) : -1;
             // [TAIL-FILL] Clamp the runtime valid extent to the padded size so
             // a malformed mask (valid > padded) can never produce an
             // out-of-bounds copy. The clamped value is the single SSA used by
@@ -1717,10 +1674,6 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
     if (mstate.isMemrefSubviewValid(ptr, rewriter)) {
       memref::SubViewOp srcSubView = mstate.getSubview(ptr, loc, rewriter);
       memref::SubViewOp dstSubView = mstate.getSubview(allocOp, loc, rewriter);
-      if (tailFillGroup >= 0) {
-        dstSubView->setAttr(kTailFillGroupAttr,
-                            rewriter.getI64IntegerAttr(tailFillGroup));
-      }
       // [HEAD-EARLY] Static unaligned mask: emit the head from an aligned
       // base BEFORE the copy, so the NPUIR vectorizer keeps a real vector
       // store (vstsx1). The [alignDown, validVal) overlap is harmless: the
@@ -1741,7 +1694,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
         const unsigned eBits =
             bufTy0.getElementType().getIntOrFloatBitWidth();
         emitStaticHeadEarly(rewriter, loc, deferredTailFillOther, allocOp, hv,
-                            bufTy0.getShape().back(), eBits, tailFillGroup);
+                            bufTy0.getShape().back(), eBits);
       }
       MemRefType dstSubViewType = mlir::cast<MemRefType>(dstSubView.getType());
 
@@ -1770,7 +1723,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
               mlir::cast<MemRefType>(allocOp.getType()).getRank() == 1;
           fillTailWithOtherDynamicScenario(
               deferredTailFillOther, allocOp, mstate.dims, rewriter,
-              tailFillGroup, staticUnaligned || headViaTensor);
+              staticUnaligned || headViaTensor);
         }
         else
           fillTailWithOtherForMaskScenario(deferredTailFillOther, allocOp,
