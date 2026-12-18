@@ -4,8 +4,6 @@ from typing import Sequence, Union
 
 from dataclasses import dataclass
 
-from triton.tools.extra.npu import aot
-
 
 def _exists(x):
     return x is not None
@@ -38,7 +36,7 @@ class HeaderParser:
         # [name, hash, suffix]
         self.kernel_name = re.compile("^([\\w]+)_([\\w]+)_([\\w]+)$")
         # [(type, name)]
-        self.c_sig = re.compile(aot.c_sig_pattern())
+        self.c_sig = re.compile("[\\s]*(\\w+)\\s(\\w+)[,]?")
         # [d|c]
         self.arg_suffix = re.compile("[c,d]")
 
@@ -176,8 +174,8 @@ def make_kernel_hints_dispatcher(name: str, metas: Sequence[KernelLinkerMeta]) -
             if hint == 1  #
             else None)
         conds = " && ".join([  #
-            aot.hint_condition(val, hint, ty)  #
-            for val, hint, ty in zip(meta.arg_names, meta.sizes, meta.arg_ctypes)  #
+            cond_fn(val, hint)  #
+            for val, hint in zip(meta.arg_names, meta.sizes)  #
             if hint is not None
         ])
         src += (f"  if ({conds})\n" if any(meta.sizes) else "if (1)\n"
@@ -270,12 +268,6 @@ if __name__ == "__main__":
         default="",
         help="String to prefix kernel dispatcher names",
     )
-    parser.add_argument(
-        "--backend",
-        type=str,
-        default="cuda",
-        help="Backend of the headers being linked (cuda|hip|npu); selects the result/stream types of the generated code (cuda.h for cuda|hip, NPU stand-ins for npu)",
-    )
     args = parser.parse_args()
 
     # metadata
@@ -293,21 +285,13 @@ if __name__ == "__main__":
     meta = meta_lists[0][0]
     get_num_algos_decl = make_get_num_algos_decl(meta)
     global_decl = make_global_decl(meta)
-    # CUDA/HIP take their types from <cuda.h>; the NPU toolchain ships no
-    # CUDA headers, so it supplies stand-ins and rewrites the type spellings.
-    if args.backend == "npu":
-        c_types_include = aot.c_types_include()
-    else:
-        c_types_include = "#include <cuda.h>"
     with args.out.with_suffix(".h").open("w") as fp:
-        out = c_types_include + "\n"
+        out = "#include <cuda.h>\n"
         out += "\n".join(algo_decls)
         out += "\n"
         out += get_num_algos_decl
         out += "\n"
         out += global_decl
-        if args.backend == "npu":
-            out = aot.rewrite_types(out)
         fp.write(out)
 
     # generate source
@@ -320,7 +304,7 @@ if __name__ == "__main__":
     default_algo_kernel = make_default_algo_kernel(meta)
     with args.out.with_suffix(".c").open("w") as fp:
         out = ""
-        out += c_types_include + "\n"
+        out += "#include <cuda.h>\n"
         out += "#include <stdint.h>\n"
         out += "#include <assert.h>\n"
         out += "\n"
@@ -335,6 +319,4 @@ if __name__ == "__main__":
         out += load_unload_def
         out += "\n"
         out += default_algo_kernel
-        if args.backend == "npu":
-            out = aot.rewrite_types(out)
         fp.write(out)
