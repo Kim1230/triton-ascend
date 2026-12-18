@@ -498,24 +498,44 @@ LogicalResult LoadConverter::toTensorAndReplaceWithHeadTensorFill(
 
   Value t = rewriter.create<bufferization::ToTensorOp>(loc, tensorType,
                                                        localMem, true, true);
-  SmallVector<OpFoldResult> offs{vC};
-  SmallVector<OpFoldResult> sizes{headSize};
-  SmallVector<OpFoldResult> strides{rewriter.getIndexAttr(1)};
-  auto sl = rewriter.create<tensor::ExtractSliceOp>(loc, t, offs, sizes,
-                                                    strides);
-  auto filled = rewriter.create<linalg::FillOp>(loc, ValueRange{other},
-                                                ValueRange{sl.getResult()});
-  auto ins = rewriter.create<tensor::InsertSliceOp>(
-      loc, filled.getResult(0), t, offs, sizes, strides);
+  // [HEAD-GUARD] When headSize == 0 at runtime (aligned valid) the head
+  // extract/fill/insert materialization is pure overhead: the aligned-value
+  // dynamic case measured C ~= B (11.5 vs 11.3) because the size-0 head
+  // structure ate the fill||copy overlap win. Guard the materialization on
+  // headSize > 0 so aligned values take the direct to_tensor path.
+  Value needHead = rewriter.create<arith::CmpIOp>(
+      loc, arith::CmpIPredicate::slt, zeroVal, headSize);
+  auto ifOp = rewriter.create<scf::IfOp>(loc, TypeRange{tensorType}, needHead,
+                                         /*withElseRegion=*/true);
+  {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
+    SmallVector<OpFoldResult> offs{vC};
+    SmallVector<OpFoldResult> sizes{headSize};
+    SmallVector<OpFoldResult> strides{rewriter.getIndexAttr(1)};
+    auto sl = rewriter.create<tensor::ExtractSliceOp>(loc, t, offs, sizes,
+                                                      strides);
+    auto filled = rewriter.create<linalg::FillOp>(loc, ValueRange{other},
+                                                  ValueRange{sl.getResult()});
+    auto ins = rewriter.create<tensor::InsertSliceOp>(
+        loc, filled.getResult(0), t, offs, sizes, strides);
+    rewriter.create<scf::YieldOp>(loc, ins.getResult());
+  }
+  {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(&ifOp.getElseRegion().front());
+    rewriter.create<scf::YieldOp>(loc, t);
+  }
+  ifOp->setAttr("hivm.unlikely_condition", rewriter.getUnitAttr());
 
-  propagateWasBoolToInt8Attr(op.getOperation(), ins.getOperation(), rewriter);
+  propagateWasBoolToInt8Attr(op.getOperation(), ifOp.getOperation(), rewriter);
 
   if (mayImplicitTransposeWithLastAxis) {
-    auto markOp = rewriter.create<annotation::MarkOp>(loc, ins.getResult());
+    auto markOp = rewriter.create<annotation::MarkOp>(loc, ifOp.getResult(0));
     markOp->setAttr(MayImplicitTransposeWithLastAxisTAG,
                     UnitAttr::get(rewriter.getContext()));
   }
-  rewriter.replaceOp(op, ins.getResult());
+  rewriter.replaceOp(op, ifOp.getResult(0));
   return success();
 }
 void LoadConverter::fillTensorWithOtherForMaskScenario(
