@@ -757,7 +757,8 @@ static void emitDynamicTailSegments(OpBuilder &b, Location loc, Value other,
                                     Value localMem, Value validVal,
                                     int64_t padded, unsigned elemBits,
                                     bool skipHead = false,
-                                    Value rowSize = nullptr) {
+                                    Value rowSize = nullptr,
+                                    bool validIsClamped = false) {
   const int64_t K = static_cast<int64_t>((32 * 8) / elemBits);
   Value paddedVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(padded));
   Value kVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(K));
@@ -765,9 +766,14 @@ static void emitDynamicTailSegments(OpBuilder &b, Location loc, Value other,
   Value oneVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(1));
   Value zeroVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(0));
 
-  // validClamped = min(max(valid, 0), padded)
-  Value validLo = b.create<arith::MaxSIOp>(loc, validVal, zeroVal);
-  Value validClamped = b.create<arith::MinSIOp>(loc, validLo, paddedVal);
+  // validClamped = min(max(valid, 0), padded); skip when the caller already
+  // clamped the valid extent (the copy uses that same SSA -> GSS can prove
+  // copy.end <= alignUp without a second, unrelated clamp value).
+  Value validClamped = validVal;
+  if (!validIsClamped) {
+    Value validLo = b.create<arith::MaxSIOp>(loc, validVal, zeroVal);
+    validClamped = b.create<arith::MinSIOp>(loc, validLo, paddedVal);
+  }
 
   // [TAIL-FILL][P1] K is a compile-time power of two, so
   //   alignUp = v + ((K - v % K) % K)
@@ -835,7 +841,8 @@ static void emitDynamicTailSegments(OpBuilder &b, Location loc, Value other,
 
 static void fillTailWithOtherDynamicScenario(
     Value other, Value localMem, ArrayRef<OpFoldResult> maskDim,
-    ConversionPatternRewriter &rewriter, bool skipHead = false) {
+    ConversionPatternRewriter &rewriter, bool skipHead = false,
+    bool validIsClamped = false) {
   auto loc = localMem.getLoc();
   auto memRefType = cast<MemRefType>(localMem.getType());
   const int64_t padded = memRefType.getShape().back();
@@ -875,7 +882,7 @@ static void fillTailWithOtherDynamicScenario(
             loc, rewriter.getIndexType(), rowSize);
     }
     emitDynamicTailSegments(rewriter, loc, other, localMem, validVal, padded,
-                            elemBits, skipHead, rowSize);
+                            elemBits, skipHead, rowSize, validIsClamped);
   }
 }
 // Masked load whose `other` is a non-scalar tensor.
@@ -1248,9 +1255,10 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
           const bool allFull = allStaticSizes && bcTy.hasStaticShape() &&
                                rankOk &&
                                tailFillStaticAllFull(bcTy, boundarySizes);
-          if (allStaticSizes && allZeroOffsets && bcTy.hasStaticShape() &&
-              rankOk && !allFull && tailFillDimsAligned(bcTy, boundarySizes))
-            bcTailFillEligible = true;
+          if (false && allStaticSizes && allZeroOffsets &&
+              bcTy.hasStaticShape() && rankOk && !allFull &&
+              tailFillDimsAligned(bcTy, boundarySizes))
+            bcTailFillEligible = true; // [F-3] boundary_check strip disabled
         }
       }
       if (bcTailFillEligible) {
@@ -1339,6 +1347,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
   Value deferredTailFillOther;  // [TAIL-FILL] non-null => fill deferred to
                                 // after the copy op
   bool dynamicTailFill = false; // [TAIL-FILL-DYN] use the 3-segment form
+  bool tailFillValidClamped = false; // clamp already applied to valid extent
   bool staticUnaligned = false; // [TAIL-FILL] static mask, not 32B-aligned
                                 // (Branch 2): head is emitted early from an
                                 // aligned base so the NPUIR vectorizer keeps
@@ -1436,12 +1445,13 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
           }
           if (allZeroOffset && allStaticDims && shapeOk && rankOk && !allFull &&
               !deinterleaveCandidate && staticCostOk &&
-              !bf16ReductionConsumed &&
+              !bf16ReductionConsumed && bufTy.getRank() == 1 &&
+              !hasValidDiscreteLoop &&
               tailFillDimsAligned(bufTy, mstate.dims)) {
             tailFillEligible = true;
           } else if (allZeroOffset && allStaticDims && shapeOk && rankOk &&
                      !allFull && !deinterleaveCandidate && staticCostOk &&
-                     !bf16ReductionConsumed &&
+                     !bf16ReductionConsumed && !hasValidDiscreteLoop &&
                      dynamicTailFillEligible(allocOp) &&
                      !tailFillCompileTimeFullTile(ptr, bufTy)) {
             // [TAIL-FILL-DYN][static-unaligned] The 32B-aligned head-hole
@@ -1481,7 +1491,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
             }
           } else if (allZeroOffset && shapeOk && rankOk && !allFull &&
                      !deinterleaveCandidate && staticCostOk &&
-                     !bf16ReductionConsumed &&
+                     !bf16ReductionConsumed && !hasValidDiscreteLoop &&
                      dynamicTailFillEligible(allocOp) &&
                      !tailFillCompileTimeFullTile(ptr, bufTy)) {
             // [TAIL-FILL-DYN] relax the static-dims gate: rank-1 with a
@@ -1503,6 +1513,9 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
                   rewriter.getIndexAttr(bufTy.getDimSize(bufTy.getRank() - 1)));
               mstate.dims.back() =
                   rewriter.create<arith::MinUIOp>(loc, v, paddedC).getResult();
+              // [B-6] the emitter must reuse THIS SSA (no second clamp) so the
+              // copy end and the align-up start are comparable in ValueBounds.
+              tailFillValidClamped = true;
             }
           }
         }
@@ -1596,7 +1609,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
               mlir::cast<MemRefType>(allocOp.getType()).getRank() == 1;
           fillTailWithOtherDynamicScenario(
               deferredTailFillOther, allocOp, mstate.dims, rewriter,
-              staticUnaligned || headViaTensor);
+              staticUnaligned || headViaTensor, tailFillValidClamped);
         }
         else
           fillTailWithOtherForMaskScenario(deferredTailFillOther, allocOp,
