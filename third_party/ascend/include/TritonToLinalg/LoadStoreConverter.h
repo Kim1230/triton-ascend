@@ -64,10 +64,10 @@ private:
                                   PatternRewriter &rewriter) const;
 
   // [V5-HEAD-TENSOR] copy + deferred tail + tensor-space head fill
-  // ([valid, alignUp)) replacement for the rank-1 dynamic deferred path.
+  // ([validClamped, headEnd)) replacement for the rank-1 dynamic deferred path.
   LogicalResult toTensorAndReplaceWithHeadTensorFill(
       triton::LoadOp &op, RankedTensorType &tensorType, Value localMem,
-      Value other, ArrayRef<OpFoldResult> maskDim,
+      Value other, Value validClamped, Value headEnd,
       bool mayImplicitTransposeWithLastAxis, const Location &loc,
       ConversionPatternRewriter &rewriter) const;
   LogicalResult toTensorAndReplace(triton::LoadOp &op,

@@ -32,8 +32,11 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
+#include "mlir/Interfaces/CallInterfaces.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
+#include "llvm/ADT/DenseSet.h"
 
-#include <cstdlib>
+#include <limits>
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HACC/Utils/Utils.h"
 #include "bishengir/Dialect/HFusion/IR/HFusion.h"
@@ -287,31 +290,6 @@ LogicalResult scalarizeIndirectAccesses(ModuleOp module) {
   return success();
 }
 
-// [TENSOR-FILL] copy has already written [0..valid) into localMem. Build
-//   %t = to_tensor %localMem
-//   %out = scf.if %valid < %padded -> tensor<N> {
-//     %sl = tensor.extract_slice %t[0..V] [full..tail]
-//     %f  = linalg.fill ins(%other) outs(%sl)
-//     %r  = tensor.insert_slice %f into %t[0..V] [full..tail]
-//     scf.yield %r
-//   } else { scf.yield %t }
-// and replace op with %out. Only the LAST dim is padded.
-// [TENSOR-FILL] Eligible when the padding is a single trailing rectangle on
-// the last dim (offset 0): any other pad shape (L-shaped, head/middle) stays
-// on the legacy whole-buffer fill.
-// [STATIC-UNALIGNED-DEFER] 2026-12-10: opt-in to route rank-1 static
-// unaligned masks through the v5 3-segment deferred path (see the [CI-SAFE]
-// comment at the branch-2 gate). Default off: the deferred tail fill
-// requires bisheng_lm5 GSS claiming; the stock CI NPUIR does not claim the
-// deferred writers (device-verified 12-05/07).
-static bool staticUnalignedDeferEnabled() {
-  static const bool enabled = [] {
-    const char *e = std::getenv("TRITON_ASCEND_STATIC_UNALIGNED_DEFER");
-    return e && e[0] == '1';
-  }();
-  return enabled;
-}
-
 LogicalResult LoadConverter::toTensorAndReplace(
     triton::LoadOp &op, RankedTensorType &tensorType, Value localMem,
     bool mayImplicitTransposeWithLastAxis, const Location &loc,
@@ -340,68 +318,27 @@ void LoadConverter::propagateWasBoolToInt8Attr(
   }
 }
 
-// [V5-HEAD-TENSOR] Replace the masked load with copy + deferred tail
+// [V5-HEAD-TENSOR] Replace the masked load with copy + deferred aligned tail
 // (memref, already emitted) + a TENSOR-space fill of the narrow head
-// [valid, alignUp):
-//   %t   = bufferization.to_tensor %localMem
-//   %sl  = tensor.extract_slice %t[valid][alignUp-valid][1]
-//   %f   = linalg.fill ins(%other) outs(%sl)
-//   %r   = tensor.insert_slice %f into %t[valid][alignUp-valid][1]
-//   replace op with %r
-// The head region is disjoint from the copy [0, valid) and the deferred
-// tail [alignUp, padded); the value-semantic chain orders it after both
-// and before every consumer, so no scheduler reorder can clobber it.
+// [validClamped, headEnd), reusing the exact SSA endpoints already built for
+// the prefix copy and aligned main tail.
 LogicalResult LoadConverter::toTensorAndReplaceWithHeadTensorFill(
     triton::LoadOp &op, RankedTensorType &tensorType, Value localMem,
-    Value other, ArrayRef<OpFoldResult> maskDim,
+    Value other, Value validClamped, Value headEnd,
     bool mayImplicitTransposeWithLastAxis, const Location &loc,
     ConversionPatternRewriter &rewriter) const {
-  MemRefType bufTy = cast<MemRefType>(localMem.getType());
-  const int64_t padded = bufTy.getShape().back();
-  const unsigned elemBits = bufTy.getElementType().getIntOrFloatBitWidth();
-  const int64_t K = static_cast<int64_t>((32 * 8) / elemBits);
-
-  Value validVal;
-  if (isa<Attribute>(maskDim.back())) {
-    validVal = rewriter.create<arith::ConstantOp>(
-        loc, cast<IntegerAttr>(cast<Attribute>(maskDim.back())));
-  } else {
-    validVal = cast<Value>(maskDim.back());
-  }
-  if (!validVal.getType().isIndex())
-    validVal = rewriter.create<arith::IndexCastOp>(
-        loc, rewriter.getIndexType(), validVal);
-
-  // validClamped = min(max(valid, 0), padded)
-  // alignUp = min((valid + K - 1) & ~(K - 1), padded)
-  // headSize = alignUp - validClamped
-  Value zeroVal = rewriter.create<arith::ConstantOp>(loc, rewriter.getIndexAttr(0));
-  Value paddedVal = rewriter.create<arith::ConstantOp>(loc, rewriter.getIndexAttr(padded));
-  Value kMinusOne = rewriter.create<arith::ConstantOp>(loc, rewriter.getIndexAttr(K - 1));
-  Value kMask = rewriter.create<arith::ConstantOp>(
-      loc, rewriter.getIndexAttr(~static_cast<int64_t>(K - 1)));
-  Value vLo = rewriter.create<arith::MaxSIOp>(loc, validVal, zeroVal);
-  Value vC = rewriter.create<arith::MinSIOp>(loc, vLo, paddedVal);
-  Value bias = rewriter.create<arith::AddIOp>(loc, vC, kMinusOne);
-  Value alignRaw = rewriter.create<arith::AndIOp>(loc, bias, kMask);
-  Value alignUp = rewriter.create<arith::MinSIOp>(loc, alignRaw, paddedVal);
-  Value headSize = rewriter.create<arith::SubIOp>(loc, alignUp, vC);
-
   Value t = rewriter.create<bufferization::ToTensorOp>(loc, tensorType,
                                                        localMem, true, true);
-  // [HEAD-GUARD] When headSize == 0 at runtime (aligned valid) the head
-  // extract/fill/insert materialization is pure overhead: the aligned-value
-  // dynamic case measured C ~= B (11.5 vs 11.3) because the size-0 head
-  // structure ate the fill||copy overlap win. Guard the materialization on
-  // headSize > 0 so aligned values take the direct to_tensor path.
   Value needHead = rewriter.create<arith::CmpIOp>(
-      loc, arith::CmpIPredicate::slt, zeroVal, headSize);
+      loc, arith::CmpIPredicate::slt, validClamped, headEnd);
   auto ifOp = rewriter.create<scf::IfOp>(loc, TypeRange{tensorType}, needHead,
                                          /*withElseRegion=*/true);
   {
     OpBuilder::InsertionGuard guard(rewriter);
     rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
-    SmallVector<OpFoldResult> offs{vC};
+    Value headSize =
+        rewriter.create<arith::SubIOp>(loc, headEnd, validClamped);
+    SmallVector<OpFoldResult> offs{validClamped};
     SmallVector<OpFoldResult> sizes{headSize};
     SmallVector<OpFoldResult> strides{rewriter.getIndexAttr(1)};
     auto sl = rewriter.create<tensor::ExtractSliceOp>(loc, t, offs, sizes,
@@ -471,419 +408,245 @@ void LoadConverter::fillTensorWithOtherForMaskScenario(
                 UnitAttr::get(rewriter.getContext()));
 }
 
-// [TAIL-FILL] A deferred tail fill writes the subview [valid_k, padded_k).
-// The vectorized fill skips a non-32B-aligned head chunk, so only defer when
-// every valid extent is a whole number of 32B vectors; otherwise keep the
-// legacy whole-buffer fill before the copy.
-static bool tailFillDimsAligned(MemRefType bufTy,
-                                ArrayRef<OpFoldResult> maskDim) {
-  Type elem = bufTy.getElementType();
-  if (!elem.isIntOrFloat())
-    return false;
-  unsigned bits = elem.getIntOrFloatBitWidth();
-  if (bits < 8 || bits % 8 != 0)
-    return false;
-  int64_t elemsPer32B = 32 / (bits / 8);
-  for (const auto &d : maskDim) {
-    auto v = getConstantIntValue(d);
-    if (!v || *v % elemsPer32B != 0)
-      return false;
-  }
-  return true;
+// [TAIL-FILL] Emit static aligned rank-1 tail fill [valid, padded) after the
+// prefix copy [0, valid). Disjoint static slices allow MTE2(copy) || V(fill).
+static void fillStatic1DTailWithOther(Value other, Value localMem,
+                                      int64_t valid, int64_t padded,
+                                      ConversionPatternRewriter &rewriter) {
+  auto loc = localMem.getLoc();
+  auto memRefType = cast<MemRefType>(localMem.getType());
+  SmallVector<OpFoldResult> offsets{rewriter.getIndexAttr(valid)};
+  SmallVector<OpFoldResult> sizes{rewriter.getIndexAttr(padded - valid)};
+  SmallVector<OpFoldResult> strides{rewriter.getIndexAttr(1)};
+  auto stripType = cast<MemRefType>(memref::SubViewOp::inferResultType(
+      memRefType, offsets, sizes, strides));
+  auto strip = rewriter.create<memref::SubViewOp>(loc, stripType, localMem,
+                                                  offsets, sizes, strides);
+  rewriter.create<linalg::FillOp>(loc, ValueRange{other},
+                                  ValueRange{strip.getResult()});
 }
 
-// [TAIL-FILL] Cost model helpers. The rewrite saves roughly `valid` elements
-// of fill work (the prefix the copy overwrites) plus the MTE2/V overlap
-// window; when that is tiny the extra control flow costs more than it saves,
-// so keep the legacy whole-buffer fill instead.
-static int64_t tailFillElemBytes(Type elemTy) {
-  if (!elemTy.isIntOrFloat())
-    return 0;
-  unsigned bits = elemTy.getIntOrFloatBitWidth();
-  return bits == 0 ? 0 : static_cast<int64_t>((bits + 7) / 8);
+// [TAIL-FILL] For static unaligned rank-1 masks (`valid % K != 0`), fill only
+// the `< 32B` narrow head `[start, end)` (`end = min(alignUp(valid, K), padded)`,
+// at most `K - 1` elements) via UB scalar stores AFTER `memref.copy` and any
+// parallel 32B-aligned main-tail fill `[alignUp, padded)`. This avoids extra UB
+// buffer materialization / UB->UB copies, prevents 32B DMA trailing-block
+// clobbering, and unrolls to paired `STP` scalar UB writes under `-O2`.
+static void fillStatic1DScalarHeadWithOther(
+    Value other, Value localMem, int64_t start, int64_t end,
+    ConversionPatternRewriter &rewriter) {
+  if (start >= end)
+    return;
+  auto loc = localMem.getLoc();
+  Value lb = rewriter.create<arith::ConstantIndexOp>(loc, start);
+  Value ub = rewriter.create<arith::ConstantIndexOp>(loc, end);
+  Value step = rewriter.create<arith::ConstantIndexOp>(loc, 1);
+  auto loop = rewriter.create<scf::ForOp>(loc, lb, ub, step);
+  OpBuilder::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPointToStart(loop.getBody());
+  rewriter.create<memref::StoreOp>(loc, other, localMem,
+                                   ValueRange{loop.getInductionVar()});
 }
 
-static int64_t tailFillBufferBytes(MemRefType ty) {
-  int64_t bytes = tailFillElemBytes(ty.getElementType());
-  if (bytes == 0)
-    return 0;
-  for (int64_t dim : ty.getShape()) {
-    if (dim <= 0)
-      return 0;
-    bytes *= dim;
-  }
-  return bytes;
-}
-
-// [TAIL-FILL] Every static mask extent fully covers its buffer dim: there is
-// nothing to pad, so the load must not defer its fill (that would only block
-// the deinterleave fast path).
-static bool tailFillStaticAllFull(MemRefType bufTy,
-                                  ArrayRef<OpFoldResult> maskDim) {
-  if (maskDim.size() != static_cast<size_t>(bufTy.getRank()))
-    return false;
-  for (unsigned i = 0; i < maskDim.size(); ++i) {
-    auto v = getConstantIntValue(maskDim[i]);
-    if (!v || *v != bufTy.getDimSize(i))
-      return false;
-  }
-  return true;
-}
-
-// [TAIL-FILL] Bytes copied by the prefix copy (static mask extents).
-static int64_t tailFillStaticValidBytes(MemRefType bufTy,
-                                        ArrayRef<OpFoldResult> maskDim) {
-  int64_t bytes = tailFillElemBytes(bufTy.getElementType());
-  if (bytes == 0)
-    return 0;
-  for (const auto &d : maskDim) {
-    auto v = getConstantIntValue(d);
-    if (!v || *v <= 0)
-      return 0;
-    bytes *= *v;
-  }
-  return bytes;
-}
-
-// [TAIL-FILL] Fill only the pad complement of a prefix-masked buffer,
-// generalized to rank-N. For each dim k where valid_k < padded_k, emit one
-// strip fill: dims < k keep their valid length, dim k covers
-// [valid_k, padded_k), dims > k span the full extent. Strips are pairwise
-// disjoint and disjoint from the copy region [0, valid_0) x ... , so a
-// preceding memref::CopyOp into that region is order-independent (disjoint
-// writes) and the downstream sync solver may overlap MTE2(copy) with V(fill).
-// Rank-1 reduces to the single tail [valid, padded); a fully-valid dim
-// contributes no strip (legacy emitted a dead scf.if(false) fill there).
+// [TAIL-FILL-DYN] Emit dynamic 32B-aligned rank-1 main tail [alignRaw, padded)
+// guarded by `alignRaw < padded`. Skipping an outer `min(alignRaw, padded)`
+// clamp both avoids 0-length VF launches (e.g. V=127, P=128 -> alignRaw=128)
+// and gives GSS an unclamped power-of-two align_up start so MTE2 || PIPE_V
+// overlap works without needing ValueBounds support on arith.minsi.
 static void
-fillTailWithOtherForMaskScenario(Value other, Value localMem,
-                                 ArrayRef<OpFoldResult> maskDim,
-                                 ConversionPatternRewriter &rewriter) {
+fillDynamic1DMainTailWithOther(Value other, Value localMem, Value alignRaw,
+                               int64_t padded,
+                               ConversionPatternRewriter &rewriter) {
   auto loc = localMem.getLoc();
-  auto memRefType = cast<MemRefType>(localMem.getType());
-  unsigned rank = memRefType.getRank();
-
-  // Defensive: all dims statically known and in range (eligibility is
-  // re-checked by the caller).
-  llvm::SmallVector<int64_t> valid;
-  valid.reserve(rank);
-  for (unsigned k = 0; k < rank; ++k) {
-    auto v = getConstantIntValue(maskDim[k]);
-    if (!v || *v < 0 || *v > memRefType.getDimSize(k))
-      return;
-    valid.push_back(*v);
-  }
-
-  for (unsigned k = 0; k < rank; ++k) {
-    if (valid[k] == memRefType.getDimSize(k))
-      continue; // dim not clipped: no strip needed
-
-    llvm::SmallVector<OpFoldResult> offsets, sizes, strides;
-    offsets.reserve(rank);
-    sizes.reserve(rank);
-    strides.reserve(rank);
-    for (unsigned d = 0; d < rank; ++d) {
-      strides.push_back(rewriter.getIndexAttr(1));
-      if (d < k) { // keep valid prefix of earlier dims
-        offsets.push_back(rewriter.getIndexAttr(0));
-        sizes.push_back(rewriter.getIndexAttr(valid[d]));
-      } else if (d == k) { // the clipped dim: [valid_k, padded_k)
-        offsets.push_back(rewriter.getIndexAttr(valid[k]));
-        sizes.push_back(
-            rewriter.getIndexAttr(memRefType.getDimSize(k) - valid[k]));
-      } else { // later dims span the full extent (covers the corner)
-        offsets.push_back(rewriter.getIndexAttr(0));
-        sizes.push_back(rewriter.getIndexAttr(memRefType.getDimSize(d)));
-      }
-    }
-    // inferResultType bakes static offsets into the type, e.g.
-    // memref<6x64xf16, strided<[64, 1], offset: 640>>
-    auto stripType = cast<MemRefType>(memref::SubViewOp::inferResultType(
-        memRefType, offsets, sizes, strides));
-    auto strip = rewriter.create<memref::SubViewOp>(loc, stripType, localMem,
-                                                    offsets, sizes, strides);
-    rewriter.create<linalg::FillOp>(loc, ValueRange{other}, ValueRange{strip});
-  }
-}
-
-// [TAIL-FILL-DYN] Eligibility for the dynamic-prefix relaxation: rank-1
-// static-shaped buffer with int/float elements whose size divides 32B. The
-// last dim of mstate.dims may be a runtime SSA value; prefix-from-zero is
-// checked by the caller.
-// [P3] Compile-time full-tile detection: if the SOURCE tensor's last dim
-// (N_COLS) is a compile-time constant AND is divisible by the padded
-// buffer's last dim (BLOCK), every strip is provably full (V == P).
-// Skip the dynamic branch entirely - no minui/guard/head/tail emitted.
-static bool tailFillCompileTimeFullTile(Value ptr, MemRefType bufTy) {
-  Value src = ptr;
-  for (int i = 0; i < 4; ++i) {
-    if (auto cast =
-            dyn_cast_or_null<memref::ReinterpretCastOp>(src.getDefiningOp())) {
-      src = cast.getSource();
-    } else {
-      break;
-    }
-  }
-  auto srcTy = dyn_cast<MemRefType>(src.getType());
-  if (!srcTy || srcTy.getRank() == 0 || bufTy.getRank() == 0)
-    return false;
-  int64_t srcLast = srcTy.getShape().back();
-  int64_t bufLast = bufTy.getShape().back();
-  if (srcLast == ShapedType::kDynamic || bufLast == ShapedType::kDynamic ||
-      bufLast <= 0)
-    return false;
-  return srcLast % bufLast == 0;
-}
-
-static bool dynamicTailFillEligible(Value localMem) {
-  auto memRefType = dyn_cast<MemRefType>(localMem.getType());
-  if (!memRefType)
-    return false;
-  // [DISABLE-RANK2] 2026-12-16: rank-2 (2D) deferred tail fill is DISABLED.
-  // In blocked/multi-load 2D kernels the emitter generates a per-row fill
-  // loop (scf.for over rows, subview + linalg.fill per row) whose startup
-  // cost (rows x blocks x loads) exceeds the double-write savings; compare
-  // the single whole-buffer fill emitted for legacy. See
-  // TAIL_FILL_COMPARE_FULL.md section 9. Rank-1 only from now on; 2D
-  // optimization is under development separately.
-  if (memRefType.getRank() != 1 || !memRefType.hasStaticShape()) {
-    return false;
-  }
-  auto elemTy = memRefType.getElementType();
-  if (!elemTy.isIntOrFloat())
-    return false;
-  unsigned bits = elemTy.getIntOrFloatBitWidth();
-  if (bits == 0 || (32 * 8) % bits != 0)
-    return false;
-  return true;
-}
-
-// [TAIL-FILL-DYN] Emit the complement fill AFTER the copy for a dynamic
-// prefix mask (valid is a runtime value):
-//   copy region : [0, valid)         (MTE2, emitted by the caller before)
-//   narrow head : [valid, alignUp)   scalar loop, no alignment hazard
-//   main tail   : [alignUp, padded)  linalg.fill, 32B-aligned start
-// with K = 32B/elemBytes, alignUp = valid + ((K - valid % K) % K), clamped to
-// padded. Regions are pairwise disjoint from the copy region, so the copy
-// carries no ordering dependency on the fill. The scalar narrow head (at
-// most K-1 iterations) removes the 32B head-hole hazard that the static-only
-// path guards against via tailFillDimsAligned.
-// [TAIL-FILL][NO-TAIL-GUARD] True when the main tail [alignUp, padded) is
-// empty (valid sits at/after the last 32B-aligned boundary). Without a main
-// tail there is no copy||tail parallelism to win, and head-early would only
-// add a serialized full-vector head write, so the caller keeps the legacy
-// whole-buffer fill for that shape.
-static bool tailFillHasNoMainTail(int64_t valid, int64_t padded, unsigned elemBits) {
-  const int64_t K = static_cast<int64_t>((32 * 8) / elemBits);
-  if (valid >= padded)
-    return true;
-  int64_t alignUp = ((valid + K - 1) / K) * K;
-  if (alignUp > padded)
-    alignUp = padded;
-  return alignUp >= padded;
-}
-
-// [TAIL-FILL][HEAD-EARLY] For a STATIC unaligned mask the head subview
-// [validVal, alignUp) starts at a non-32B-aligned offset, and the NPUIR
-// vectorizer folds the constant predicate + byte count into a NOP store
-// (observed: pge.b16(0,0) + const 16 -> head region stays uninit). Emit the
-// head BEFORE the copy from an ALIGNED base instead:
-//   head = fill [alignDown(validVal, H), alignUp)   (H = 256B vector width)
-// so the vectorizer keeps a real vector store (vstsx1), and the [alignDown,
-// validVal) overlap is harmless because the following copy overwrites it.
-static void emitStaticHeadEarly(OpBuilder &b, Location loc, Value other,
-                                Value localMem, Value validVal,
-                                int64_t padded, unsigned elemBits) {
-  const int64_t K = static_cast<int64_t>((32 * 8) / elemBits);
-  // H = vector width in elements (256B). bf16/f16 -> 128, f32/i32 -> 64.
-  const int64_t H = static_cast<int64_t>(256 * 8 / elemBits);
-  Value paddedVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(padded));
-  Value zeroVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(0));
-  Value kMinusOneVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(K - 1));
-  Value kAlignMaskVal = b.create<arith::ConstantOp>(
-      loc, b.getIndexAttr(~static_cast<int64_t>(K - 1)));
-  Value hAlignMaskVal = b.create<arith::ConstantOp>(
-      loc, b.getIndexAttr(~static_cast<int64_t>(H - 1)));
-
-  // validClamped = min(max(valid, 0), padded)
-  Value validLo = b.create<arith::MaxSIOp>(loc, validVal, zeroVal);
-  Value validClamped = b.create<arith::MinSIOp>(loc, validLo, paddedVal);
-
-  // alignUp = (valid + K - 1) & ~(K - 1), clamped to padded
-  Value alignBias = b.create<arith::AddIOp>(loc, validClamped, kMinusOneVal);
-  Value alignRaw = b.create<arith::AndIOp>(loc, alignBias, kAlignMaskVal);
-  Value alignUp = b.create<arith::MinSIOp>(loc, alignRaw, paddedVal);
-  // [ATTR-FORM] emitStaticHeadEarly only runs for a STATIC unaligned mask
-  // (validVal is a compile-time constant), so compute the aligned head bounds
-  // here and build the subview with ATTRIBUTE operands. A value-form subview
-  // gets canonicalized: the constant operands fold into attributes, a NEW op
-  // replaces the old one, and the hivm tag is NOT inherited -> GSS never
-  // claims the head fill -> bare vectorizer path -> pge(0,0) NOP.
-  if (auto cst = getConstantIntValue(validVal)) {
-    const int64_t v = *cst;
-    const int64_t alignDownV = v & ~(H - 1);
-    int64_t alignUpV = ((v + K - 1) / K) * K;
-    if (alignUpV > padded)
-      alignUpV = padded;
-    int64_t headSizeV = padded - alignDownV;
-    if (headSizeV < 0)
-      headSizeV = 0;
-    if (headSizeV > H)
-      headSizeV = H;
-    auto headView = b.create<memref::SubViewOp>(
-        loc, localMem,
-        ArrayRef<OpFoldResult>{b.getIndexAttr(alignDownV)},
-        ArrayRef<OpFoldResult>{b.getIndexAttr(headSizeV)},
-        ArrayRef<OpFoldResult>{b.getIndexAttr(1)});
-    b.create<linalg::FillOp>(loc, ValueRange{other},
-                             ValueRange{headView.getResult()});
-  } else {
-    // Defensive fallback (unreachable for the static-unaligned caller).
-    Value alignDown = b.create<arith::AndIOp>(loc, validClamped, hAlignMaskVal);
-    Value hVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(H));
-    Value room = b.create<arith::SubIOp>(loc, paddedVal, alignDown);
-    Value headSize = b.create<arith::MinSIOp>(loc, hVal, room);
-    auto headView = b.create<memref::SubViewOp>(
-        loc, localMem, ArrayRef<OpFoldResult>{alignDown},
-        ArrayRef<OpFoldResult>{headSize},
-        ArrayRef<OpFoldResult>{b.getIndexAttr(1)});
-    b.create<linalg::FillOp>(loc, ValueRange{other},
-                             ValueRange{headView.getResult()});
-  }
-}
-
-// [TAIL-FILL-DYN] Emit clamp + narrow head + aligned tail at the builder's
-// current insertion point.
-static void emitDynamicTailSegments(OpBuilder &b, Location loc, Value other,
-                                    Value localMem, Value validVal,
-                                    int64_t padded, unsigned elemBits,
-                                    bool skipHead = false,
-                                    Value rowSize = nullptr,
-                                    bool validIsClamped = false) {
-  const int64_t K = static_cast<int64_t>((32 * 8) / elemBits);
-  Value paddedVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(padded));
-  Value kVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(K));
-  (void)kVal; // [P1] modulo chain replaced by mask form below
-  Value oneVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(1));
-  Value zeroVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(0));
-
-  // validClamped = min(max(valid, 0), padded); skip when the caller already
-  // clamped the valid extent (the copy uses that same SSA -> GSS can prove
-  // copy.end <= alignUp without a second, unrelated clamp value).
-  Value validClamped = validVal;
-  if (!validIsClamped) {
-    Value validLo = b.create<arith::MaxSIOp>(loc, validVal, zeroVal);
-    validClamped = b.create<arith::MinSIOp>(loc, validLo, paddedVal);
-  }
-
-  // [TAIL-FILL][P1] K is a compile-time power of two, so
-  //   alignUp = v + ((K - v % K) % K)
-  // is exactly  (v + K - 1) & ~(K - 1), then clamped to padded.
-  // The mask form lowers to one ADD + one AND (+ the existing MIN) instead of
-  // two REM + SUB + ADD, which used to be expanded into a long sequence of
-  // shift / insert / saturating ops on the scalar unit (measured ~+78
-  // instructions per deferred load before this change).
-  Value kMinusOneVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(K - 1));
-  Value kAlignMaskVal = b.create<arith::ConstantOp>(
-      loc, b.getIndexAttr(~static_cast<int64_t>(K - 1)));
-  Value alignBias = b.create<arith::AddIOp>(loc, validClamped, kMinusOneVal);
-  Value alignRaw = b.create<arith::AndIOp>(loc, alignBias, kAlignMaskVal);
-  Value alignUp = b.create<arith::MinSIOp>(loc, alignRaw, paddedVal);
-
-  // 1) narrow head: ONE linalg.fill on the small subview [validVal, alignUp).
-  // Replaces the scalar scf.for loop (~32 instrs) with a single IR op.
-  // The NPUIR lowers it to 1-2 vector ops if possible, or a short loop
-  // at worst (still cheaper than the manual scalar loop).
-  // [HEAD-EARLY] For a static unaligned mask the head is emitted BEFORE the
-  // copy from an aligned base (see emitStaticHeadEarly), so skip it here.
-  const bool is2D = mlir::cast<MemRefType>(localMem.getType()).getRank() == 2;
-  // [RANK2-ROWFILL] Emit one fill per row for a 2D buffer: each row's
-  // [colOff, colOff+colSize) is CONTIGUOUS in memory, so the NPUIR
-  // vectorizer can emit a single vector store per iteration. The previous
-  // single 2D strided subview fill was handled per-row with a stride (and
-  // could degrade to scalar code), which measured ~4x slower than the
-  // legacy whole-buffer fill on a pure load+store kernel.
-  auto emitRowFill = [&](Value colOff, Value colSize) {
-    if (is2D) {
-      assert(rowSize && "2D tail fill needs the row size");
-      Value zeroIdx = b.create<arith::ConstantOp>(loc, b.getIndexAttr(0));
-      Value oneIdx = b.create<arith::ConstantOp>(loc, b.getIndexAttr(1));
-      auto forOp = b.create<scf::ForOp>(loc, zeroIdx, rowSize, oneIdx);
-      {
-        OpBuilder::InsertionGuard guard(b);
-        b.setInsertionPointToStart(&forOp.getRegion().front());
-        Value iv = forOp.getInductionVar();
-        auto sv = b.create<memref::SubViewOp>(
-            loc, localMem,
-            ArrayRef<OpFoldResult>{iv, colOff},
-            ArrayRef<OpFoldResult>{oneIdx, colSize},
-            ArrayRef<OpFoldResult>{b.getIndexAttr(1), b.getIndexAttr(1)});
-        b.create<linalg::FillOp>(loc, ValueRange{other},
-                                 ValueRange{sv.getResult()});
-      }
-      return;
-    }
-    auto sv = b.create<memref::SubViewOp>(
-        loc, localMem, ArrayRef<OpFoldResult>{colOff},
-        ArrayRef<OpFoldResult>{colSize},
-        ArrayRef<OpFoldResult>{b.getIndexAttr(1)});
-    b.create<linalg::FillOp>(loc, ValueRange{other},
-                             ValueRange{sv.getResult()});
-  };
-  if (!skipHead) {
-    Value headSize = b.create<arith::SubIOp>(loc, alignUp, validVal);
-    emitRowFill(validVal, headSize);
-  }
-
-  // 2) main tail: linalg.fill on [alignUp, padded).
-  Value tailSize = b.create<arith::SubIOp>(loc, paddedVal, alignUp);
-  emitRowFill(alignUp, tailSize);
-}
-
-static void fillTailWithOtherDynamicScenario(
-    Value other, Value localMem, ArrayRef<OpFoldResult> maskDim,
-    ConversionPatternRewriter &rewriter, bool skipHead = false,
-    bool validIsClamped = false) {
-  auto loc = localMem.getLoc();
-  auto memRefType = cast<MemRefType>(localMem.getType());
-  const int64_t padded = memRefType.getShape().back();
-  const unsigned elemBits = memRefType.getElementType().getIntOrFloatBitWidth();
-
-  Value validVal;
-  if (isa<Attribute>(maskDim.back())) {
-    validVal = rewriter.create<arith::ConstantOp>(
-        loc, cast<IntegerAttr>(cast<Attribute>(maskDim.back())));
-  } else {
-    validVal = cast<Value>(maskDim.back());
-  }
-  if (!validVal.getType().isIndex()) {
-    validVal = rewriter.create<arith::IndexCastOp>(loc, rewriter.getIndexType(),
-                                                   validVal);
-  }
-
-  // Conditional form: a mask-saturated iteration skips head/tail entirely.
-  Value paddedVal =
-      rewriter.create<arith::ConstantOp>(loc, rewriter.getIndexAttr(padded));
-  Value needFill = rewriter.create<arith::CmpIOp>(
-      loc, arith::CmpIPredicate::slt, validVal, paddedVal);
-  auto ifOp = rewriter.create<scf::IfOp>(loc, needFill);
+  Value paddedIdx = rewriter.create<arith::ConstantIndexOp>(loc, padded);
+  Value needMainTail = rewriter.create<arith::CmpIOp>(
+      loc, arith::CmpIPredicate::slt, alignRaw, paddedIdx);
+  auto tailIf = rewriter.create<scf::IfOp>(loc, needMainTail);
   {
     OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
-    Value rowSize = nullptr;
-    if (memRefType.getRank() == 2) {
-      if (isa<Attribute>(maskDim.front())) {
-        rowSize = rewriter.create<arith::ConstantOp>(
-            loc, cast<IntegerAttr>(cast<Attribute>(maskDim.front())));
-      } else {
-        rowSize = cast<Value>(maskDim.front());
-      }
-      if (!rowSize.getType().isIndex())
-        rowSize = rewriter.create<arith::IndexCastOp>(
-            loc, rewriter.getIndexType(), rowSize);
-    }
-    emitDynamicTailSegments(rewriter, loc, other, localMem, validVal, padded,
-                            elemBits, skipHead, rowSize, validIsClamped);
+    rewriter.setInsertionPointToStart(&tailIf.getThenRegion().front());
+    Value tailSize = rewriter.create<arith::SubIOp>(loc, paddedIdx, alignRaw);
+    auto tailSv = rewriter.create<memref::SubViewOp>(
+        loc, localMem, ArrayRef<OpFoldResult>{alignRaw},
+        ArrayRef<OpFoldResult>{tailSize},
+        ArrayRef<OpFoldResult>{rewriter.getIndexAttr(1)});
+    rewriter.create<linalg::FillOp>(loc, ValueRange{other},
+                                    ValueRange{tailSv.getResult()});
   }
+}
+
+static bool isProvenSignedNonNeg(Value v, unsigned depth = 0) {
+  if (!v || depth >= 6)
+    return false;
+  if (auto c = getConstantIntValue(v))
+    return *c >= 0;
+  if (auto mx = v.getDefiningOp<arith::MaxSIOp>())
+    return isProvenSignedNonNeg(mx.getLhs(), depth + 1) ||
+           isProvenSignedNonNeg(mx.getRhs(), depth + 1);
+  if (auto mn = v.getDefiningOp<arith::MinSIOp>())
+    return isProvenSignedNonNeg(mn.getLhs(), depth + 1) &&
+           isProvenSignedNonNeg(mn.getRhs(), depth + 1);
+  return false;
+}
+
+static bool isProvenSignedLEConst(Value v, int64_t maxConst,
+                                  unsigned depth = 0) {
+  if (!v || depth >= 6)
+    return false;
+  if (auto c = getConstantIntValue(v))
+    return *c <= maxConst;
+  if (auto mn = v.getDefiningOp<arith::MinSIOp>())
+    return isProvenSignedLEConst(mn.getLhs(), maxConst, depth + 1) ||
+           isProvenSignedLEConst(mn.getRhs(), maxConst, depth + 1);
+  if (auto mx = v.getDefiningOp<arith::MaxSIOp>())
+    return isProvenSignedLEConst(mx.getLhs(), maxConst, depth + 1) &&
+           isProvenSignedLEConst(mx.getRhs(), maxConst, depth + 1);
+  return false;
+}
+
+static bool isAlreadySignedClampedTo(Value v, int64_t padded) {
+  return v && v.getType().isIndex() && isProvenSignedNonNeg(v) &&
+         isProvenSignedLEConst(v, padded);
+}
+
+// Return true when deferring the padding fill after memref.copy could break a
+// downstream fusion or consumer assumption:
+// - Direct MergeConcatLoadBuffer candidates (complementary masked loads joined
+//   by extract_slice + insert_slice or cat/join), where MergeConcatLoadBuffer
+//   requires a pre-copy whole-buffer fill;
+// - Cross-function escape (call / non-void function return);
+// - Cube / transpose consumers (DotOpInterface / *.dot / triton::TransOp);
+// - Unbounded-depth BF16 reductions (penetrating scf.if / scf.for / scf.while /
+//   other region-bearing control flow).
+static bool hasOtherLoadSource(Value v, Operation *selfLoad,
+                               unsigned depth = 0) {
+  if (!v || depth >= 6)
+    return false;
+  Operation *def = v.getDefiningOp();
+  if (!def)
+    return false;
+  if (isa<triton::LoadOp>(def))
+    return def != selfLoad;
+  if (isa<bufferization::ToTensorOp>(def))
+    return true;
+  if (auto ext = dyn_cast<tensor::ExtractSliceOp>(def))
+    return hasOtherLoadSource(ext.getSource(), selfLoad, depth + 1);
+  if (auto ins = dyn_cast<tensor::InsertSliceOp>(def))
+    return hasOtherLoadSource(ins.getSource(), selfLoad, depth + 1) ||
+           hasOtherLoadSource(ins.getDest(), selfLoad, depth + 1);
+  if (auto mark = dyn_cast<annotation::MarkOp>(def))
+    return mark->getNumOperands() > 0 &&
+           hasOtherLoadSource(mark->getOperand(0), selfLoad, depth + 1);
+  if (auto ifOp = dyn_cast<scf::IfOp>(def)) {
+    auto res = cast<OpResult>(v);
+    unsigned idx = res.getResultNumber();
+    bool hit = idx < ifOp.thenYield()->getNumOperands() &&
+               hasOtherLoadSource(ifOp.thenYield()->getOperand(idx), selfLoad,
+                                  depth + 1);
+    if (!hit && ifOp.elseBlock() && idx < ifOp.elseYield()->getNumOperands())
+      hit = hasOtherLoadSource(ifOp.elseYield()->getOperand(idx), selfLoad,
+                               depth + 1);
+    return hit;
+  }
+  return false;
+}
+
+static bool hasIncompatibleTailFillConsumer(triton::LoadOp op, bool isBF16) {
+  Value root = op.getResult();
+  for (OpOperand &directUse : root.getUses()) {
+    Operation *u = directUse.getOwner();
+    if (isa<triton::CatOp, triton::JoinOp>(u))
+      return true;
+    if (auto ins = dyn_cast<tensor::InsertSliceOp>(u)) {
+      Value otherBranch =
+          (ins.getDest() == root) ? ins.getSource() : ins.getDest();
+      if (hasOtherLoadSource(otherBranch, op.getOperation()))
+        return true;
+    } else if (auto ext = dyn_cast<tensor::ExtractSliceOp>(u)) {
+      for (Operation *extUser : ext->getUsers()) {
+        if (auto ins = dyn_cast<tensor::InsertSliceOp>(extUser)) {
+          Value otherBranch =
+              (ins.getSource() == ext.getResult()) ? ins.getDest()
+                                                   : ins.getSource();
+          if (hasOtherLoadSource(otherBranch, op.getOperation()))
+            return true;
+        }
+      }
+    }
+  }
+
+  llvm::DenseSet<Value> visited;
+  SmallVector<Value, 16> worklist;
+  auto enqueue = [&](Value v) {
+    if (v && visited.insert(v).second)
+      worklist.push_back(v);
+  };
+  enqueue(root);
+
+  while (!worklist.empty()) {
+    Value cur = worklist.pop_back_val();
+    for (OpOperand &use : cur.getUses()) {
+      Operation *user = use.getOwner();
+      if (isa<CallOpInterface, DotOpInterface, triton::TransOp>(user) ||
+          user->getName().getStringRef().ends_with(".dot"))
+        return true;
+      if (user->hasTrait<OpTrait::ReturnLike>() &&
+          isa_and_nonnull<FunctionOpInterface>(user->getParentOp()))
+        return true;
+      if (isBF16 && isa<triton::ReduceOp, linalg::ReduceOp>(user))
+        return true;
+
+      for (Value res : user->getResults())
+        enqueue(res);
+
+      if (auto forOp = dyn_cast<scf::ForOp>(user)) {
+        OperandRange initArgs = forOp.getInitArgs();
+        if (!initArgs.empty()) {
+          unsigned firstInit = initArgs.getBeginOperandIndex();
+          unsigned argNo = use.getOperandNumber();
+          if (argNo >= firstInit && argNo < firstInit + initArgs.size()) {
+            unsigned idx = argNo - firstInit;
+            enqueue(forOp.getRegionIterArgs()[idx]);
+            enqueue(forOp.getResult(idx));
+          }
+        }
+      } else if (auto whileOp = dyn_cast<scf::WhileOp>(user)) {
+        unsigned idx = use.getOperandNumber();
+        if (idx < whileOp.getBeforeArguments().size())
+          enqueue(whileOp.getBeforeArguments()[idx]);
+        for (Value res : whileOp->getResults())
+          enqueue(res);
+      } else if (auto yieldOp = dyn_cast<scf::YieldOp>(user)) {
+        Operation *parent = yieldOp->getParentOp();
+        unsigned idx = use.getOperandNumber();
+        if (auto forOp = dyn_cast_if_present<scf::ForOp>(parent)) {
+          if (idx < forOp.getRegionIterArgs().size())
+            enqueue(forOp.getRegionIterArgs()[idx]);
+          if (idx < forOp.getNumResults())
+            enqueue(forOp.getResult(idx));
+        } else if (auto whileOp = dyn_cast_if_present<scf::WhileOp>(parent)) {
+          if (idx < whileOp.getBeforeArguments().size())
+            enqueue(whileOp.getBeforeArguments()[idx]);
+          for (Value res : whileOp->getResults())
+            enqueue(res);
+        } else if (parent && idx < parent->getNumResults()) {
+          enqueue(parent->getResult(idx));
+        }
+      } else if (auto condOp = dyn_cast<scf::ConditionOp>(user)) {
+        if (auto whileOp =
+                dyn_cast_if_present<scf::WhileOp>(condOp->getParentOp())) {
+          unsigned idx = use.getOperandNumber();
+          if (idx > 0) {
+            if (idx - 1 < whileOp.getAfterArguments().size())
+              enqueue(whileOp.getAfterArguments()[idx - 1]);
+            if (idx - 1 < whileOp.getNumResults())
+              enqueue(whileOp.getResult(idx - 1));
+          }
+        }
+      }
+    }
+  }
+  return false;
 }
 // Masked load whose `other` is a non-scalar tensor.
 // ---------------------------------------------------------------------------
@@ -894,30 +657,30 @@ static void fillTailWithOtherDynamicScenario(
 //   x = tl.load(in_ptr + offs, mask=mask, other=mask)
 //   tl.store(out_ptr + offs, x, mask=mask)
 //
-// TTIR (fp 锟?uitofp; int 锟?extui/extsi):
+// TTIR (fp — uitofp; int — extui/extsi):
 //   %mask  = arith.cmpi slt, %offs, %N : tensor<Nx i1>
-//   %other = arith.uitofp %mask 锟?           // or arith.extui for i8
+//   %other = arith.uitofp %mask …            // or arith.extui for i8
 //   %x     = tt.load %ptr, %mask, %other
 //
 // Lowering (linalg):
 //   %alloc = memref.alloc()
 //   memref.copy %src_view, %dst_view         // active SRC only
 //   %loaded = bufferization.to_tensor %alloc
-//   %zeros  = linalg.fill 0                  // [OTHER] cast(mask)锟? on pad
+//   %zeros  = linalg.fill 0                  // [OTHER] cast(mask)→0 on pad
 //   %x = arith.select %mask, %loaded, %zeros
 // ---------------------------------------------------------------------------
 // Case 2: other = prior tensor
 //   (Python: other = tl.load(fill_ptr+offs); x = tl.load(ptr, mask=mask,
-//   other=other); tl.store(out, x)  # full store 锟?pad must stay OTHER)
+//   other=other); tl.store(out, x)  # full store — pad must stay OTHER)
 //
 // TTIR:
 //   %other = tt.load %fill_ptr
 //   %x     = tt.load %ptr, %mask, %other
 //
 // Lowering:
-//   %other_t = bufferization.to_tensor 锟?   // prior load
+//   %other_t = bufferization.to_tensor …    // prior load
 //   %alloc = memref.alloc()
-//   memref.copy 锟?                          // active SRC
+//   memref.copy …                           // active SRC
 //   %loaded = bufferization.to_tensor %alloc
 //   %x = arith.select %mask, %loaded, %other_t
 // ---------------------------------------------------------------------------
@@ -944,7 +707,7 @@ LogicalResult LoadConverter::replaceMaskedLoadWithTensorOther(
                     UnitAttr::get(rewriter.getContext()));
   }
 
-  // Case 1: cast(mask) 锟?inactive is 0. Cover fp (uitofp/sitofp) and int
+  // Case 1: cast(mask) → inactive is 0. Cover fp (uitofp/sitofp) and int
   // (extui/extsi). Case 2: keep prior tensor as-is.
   Value otherVal = tensorOther;
   if (Value remappedOther = rewriter.getRemappedValue(tensorOther))
@@ -1226,7 +989,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
       getLegacyBoundary(op, ptr, rewriter, srcOffsets, dstOffsets,
                         boundarySizes);
     }
-    Value deferredBoundaryTailFill;    auto padding = op.getPadding();
+    auto padding = op.getPadding();
     if (padding.has_value()) {
       TypedAttr padAttr = rewriter.getZeroAttr(memRefElementType);
       // triton already ensure only NAN and ZERO are passed in
@@ -1239,34 +1002,8 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
       }
       auto padVal = rewriter.create<arith::ConstantOp>(loc, padAttr);
 
-      // [TAIL-FILL-BC] boundaryCheck path: defer fill when eligible
-      bool bcTailFillEligible = false;
-      {
-        bool allStaticSizes = true;
-        bool allZeroOffsets = true;
-        for (const auto &sz : boundarySizes)
-          allStaticSizes =
-              allStaticSizes && getConstantIntValue(sz).has_value();
-        for (const auto &off : dstOffsets)
-          allZeroOffsets = allZeroOffsets && isConstantIntValue(off, 0);
-        if (auto bcTy = dyn_cast<MemRefType>(allocOp.getType())) {
-          const bool rankOk =
-              static_cast<size_t>(bcTy.getRank()) == boundarySizes.size();
-          const bool allFull = allStaticSizes && bcTy.hasStaticShape() &&
-                               rankOk &&
-                               tailFillStaticAllFull(bcTy, boundarySizes);
-          if (false && allStaticSizes && allZeroOffsets &&
-              bcTy.hasStaticShape() && rankOk && !allFull &&
-              tailFillDimsAligned(bcTy, boundarySizes))
-            bcTailFillEligible = true; // [F-3] boundary_check strip disabled
-        }
-      }
-      if (bcTailFillEligible) {
-        deferredBoundaryTailFill = padVal;
-      } else {
-        fillTensorWithOtherForMaskScenario(padVal, allocOp, boundarySizes,
-                                           rewriter);
-      }
+      fillTensorWithOtherForMaskScenario(padVal, allocOp, boundarySizes,
+                                         rewriter);
     }
     auto srcSubView = mlir::ConverterUtils::makeSubViewOp(
         ptr, srcOffsets, boundarySizes, loc, rewriter);
@@ -1275,11 +1012,6 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
     auto copyOp = rewriter.create<memref::CopyOp>(loc, srcSubView, dstSubview);
     propagateWasBoolToInt8Attr(op.getOperation(), copyOp.getOperation(),
                                rewriter);
-    // [TAIL-FILL-BC] strip fills AFTER the copy
-    if (deferredBoundaryTailFill) {
-      fillTailWithOtherForMaskScenario(deferredBoundaryTailFill, allocOp,
-                                       boundarySizes, rewriter);
-    }
     if (mayImplicitTransposeWithLastAxis) {
       auto markOp = rewriter.create<annotation::MarkOp>(loc, dstSubview);
       markOp->setAttr(MayImplicitTransposeWithLastAxisTAG,
@@ -1344,188 +1076,71 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
       ptrStrides.back() == 2 && memRefType.getShape().back() % 2 == 0;
 
   Value tensorOtherBase;
-  Value deferredTailFillOther;  // [TAIL-FILL] non-null => fill deferred to
-                                // after the copy op
-  bool dynamicTailFill = false; // [TAIL-FILL-DYN] use the 3-segment form
-  bool tailFillValidClamped = false; // clamp already applied to valid extent
-  bool staticUnaligned = false; // [TAIL-FILL] static mask, not 32B-aligned
-                                // (Branch 2): head is emitted early from an
-                                // aligned base so the NPUIR vectorizer keeps
-                                // a real vector store instead of folding the
-                                // predicate to a NOP.
+  Value deferredTailFillOther;
+  bool dynamicTailFill = false;
+  int64_t staticMainTailStart = 0;
+  int64_t staticScalarHeadStart = 0;
+  int64_t staticScalarHeadEnd = 0;
+  int64_t tailFillPadded = 0;
+  int64_t tailFillAlignK = 0;
+  Value dynV;
+  Value dynU;
+  Value dynH;
   if (other) {
     auto scalarOther =
         mlir::ConverterUtils::getScalarValue(other, loc, rewriter);
     if (scalarOther) {
-      // [TAIL-FILL] rank-N static zero-offset prefix + switch on =>
-      // defer the fill: emit strip-only fills AFTER the copy instead of a
-      // whole-buffer fill BEFORE it. Disjoint write regions remove the
-      // ordering dependency between MTE2(copy) and V(fill).
       bool tailFillEligible = false;
-      {
-        bool allZeroOffset = true;
-        bool allStaticDims = true;
-        for (const auto &off : mstate.offsets)
-          allZeroOffset = allZeroOffset && isConstantIntValue(off, 0);
-        for (const auto &dim : mstate.dims)
-          allStaticDims = allStaticDims && getConstantIntValue(dim).has_value();
-        if (auto bufTy = dyn_cast<MemRefType>(allocOp.getType())) {
-          const bool rankOk =
-              mstate.getRank() == static_cast<int64_t>(bufTy.getRank());
-          // [RANK2] 2D with a static last dim is shape-OK even when the row
-          // dim is dynamic (n_rows runtime, e.g. fused_add_layernorm).
-          const bool shapeOk =
-              bufTy.hasStaticShape() ||
-              (bufTy.getRank() == 2 &&
-               bufTy.getShape().back() != ShapedType::kDynamic);
-          // [TAIL-FILL][BF16-REDUCTION-GUARD] bf16 loads whose result feeds a
-          // reduction (rmsnorm row window + tl.sum) are mis-scheduled by GSS:
-          // the deferred fill ends up AFTER the reduction, so the reduction
-          // reads an uninitialized [alignUp, padded) region. Until the NPUIR
-          // fix (hard fill->consumer dependency) lands from load_mask5, keep
-          // the legacy whole-buffer fill for this shape only.
-          bool bf16ReductionConsumed = false;
-          if (bufTy.getElementType().isBF16()) {
-            // [TAIL-FILL][BF16-REDUCTION-GUARD] Walk def->use chains instead
-            // of only direct users: rmsnorm-style consumption goes through
-            // elementwise intermediates (load -> x*x -> tl.sum), which the
-            // direct-only match missed, so bf16 reductions still hit the
-            // GSS mis-order and read an uninitialized tail. Bounded BFS over
-            // the dataflow; any reachable triton::ReduceOp counts.
-            SmallVector<Operation *, 16> visited;
-            SmallVector<Operation *, 16> worklist;
-            for (OpOperand &use : op.getResult().getUses())
-              worklist.push_back(use.getOwner());
-            for (int depth = 0; depth < 6 && !worklist.empty() &&
-                                 !bf16ReductionConsumed;
-                 ++depth) {
-              SmallVector<Operation *, 16> next;
-              for (Operation *cur : worklist) {
-                if (llvm::is_contained(visited, cur))
-                  continue;
-                visited.push_back(cur);
-                if (isa<triton::ReduceOp>(cur)) {
-                  bf16ReductionConsumed = true;
-                  break;
+      if (!hasValidDiscreteLoop &&
+          !op->hasAttr(ConverterUtils::discreteAttrName) &&
+          isa_and_nonnull<memref::AllocOp>(allocOp.getDefiningOp()) &&
+          !samePaddingValue(reusablePadding, scalarOther)) {
+        auto bufTy = dyn_cast<MemRefType>(allocOp.getType());
+        if (bufTy && bufTy.getRank() == 1 && bufTy.hasStaticShape() &&
+            mstate.getRank() == 1 &&
+            isConstantIntValue(mstate.offsets[0], 0)) {
+          const int64_t padded = bufTy.getDimSize(0);
+          Type elemTy = bufTy.getElementType();
+          const unsigned elemBits =
+              elemTy.isIntOrFloat() ? elemTy.getIntOrFloatBitWidth() : 0;
+          if (padded > 0 && elemBits >= 8 && (256 % elemBits) == 0) {
+            const int64_t K = static_cast<int64_t>(256 / elemBits);
+            bool deinterleaveCandidate = false;
+            if (ptr.getDefiningOp<memref::ReinterpretCastOp>() &&
+                memRefType.getRank() == 1) {
+              auto stridesAndOffset = memRefType.getStridesAndOffset();
+              deinterleaveCandidate =
+                  stridesAndOffset.first.back() == 2 &&
+                  memRefType.getShape().back() % 2 == 0 &&
+                  isConstantIntValue(mstate.dims[0],
+                                     memRefType.getShape().back());
+            }
+            if (padded <= std::numeric_limits<int64_t>::max() - (K - 1) &&
+                !deinterleaveCandidate &&
+                !hasIncompatibleTailFillConsumer(op, elemTy.isBF16())) {
+              tailFillPadded = padded;
+              tailFillAlignK = K;
+              if (auto cstV = getConstantIntValue(mstate.dims[0])) {
+                if (*cstV > 0 && *cstV < padded) {
+                  tailFillEligible = true;
+                  if ((*cstV % K) == 0) {
+                    staticMainTailStart = *cstV;
+                  } else {
+                    int64_t alignUp = ((*cstV + K - 1) / K) * K;
+                    staticMainTailStart = alignUp;
+                    staticScalarHeadStart = *cstV;
+                    staticScalarHeadEnd = std::min(alignUp, padded);
+                  }
                 }
-                for (Value res : cur->getResults())
-                  for (Operation *u : res.getUsers())
-                    next.push_back(u);
+              } else if (isa<Value>(mstate.dims[0])) {
+                tailFillEligible = true;
+                dynamicTailFill = true;
               }
-              worklist = next;
-            }
-          }
-          // [TAIL-FILL] Nothing to pad: leave the legacy (dead) fill alone so
-          // the deinterleave fast path stays available.
-          const bool allFull = allZeroOffset && allStaticDims && shapeOk &&
-                               rankOk &&
-                               tailFillStaticAllFull(bufTy, mstate.dims);
-          // Dynamic extents cannot be priced at compile time; fall back to the
-          // buffer-size gate below for them.
-          // Deferred fill is a pure reorder for static paths and
-          // adds ~3 scalar ops for dynamic; the disjoint-write
-          // parallelism holds for every size. No byte gate needed.
-          const bool staticCostOk = true;
-          // [TAIL-FILL] Deinterleave keeps priority: it consumes the pre-copy
-          // whole-buffer fill and saves MTE2 bandwidth, which outweighs the
-          // tail-fill win for the same load. Only skip deferral when the load
-          // really looks deinterleavable (stride-2 source, full last dim).
-          bool deinterleaveCandidate = false;
-          if (allZeroOffset && shapeOk && rankOk &&
-              ptr.getDefiningOp<memref::ReinterpretCastOp>() &&
-              bufTy.getRank() > 0) {
-            const int64_t lastDim = memRefType.getRank() - 1;
-            auto stridesAndOffset = memRefType.getStridesAndOffset();
-            deinterleaveCandidate =
-                stridesAndOffset.first.back() == 2 &&
-                memRefType.getShape().back() % 2 == 0 &&
-                isConstantIntValue(mstate.offsets[lastDim], 0) &&
-                isConstantIntValue(mstate.dims[lastDim],
-                                   memRefType.getShape().back());
-          }
-          if (allZeroOffset && allStaticDims && shapeOk && rankOk && !allFull &&
-              !deinterleaveCandidate && staticCostOk &&
-              !bf16ReductionConsumed && bufTy.getRank() == 1 &&
-              !hasValidDiscreteLoop &&
-              tailFillDimsAligned(bufTy, mstate.dims)) {
-            tailFillEligible = true;
-          } else if (allZeroOffset && allStaticDims && shapeOk && rankOk &&
-                     !allFull && !deinterleaveCandidate && staticCostOk &&
-                     !bf16ReductionConsumed && !hasValidDiscreteLoop &&
-                     dynamicTailFillEligible(allocOp) &&
-                     !tailFillCompileTimeFullTile(ptr, bufTy)) {
-            // [TAIL-FILL-DYN][static-unaligned] The 32B-aligned head-hole
-            // hazard is handled by the 3-segment form (narrow head fill
-            // [valid, alignUp) + aligned main tail), so a *static* mask whose
-            // valid extent is not 32B-aligned can also defer the fill through
-            // it. The head is at most K-1 elements, the main tail starts at a
-            // 32B boundary, and both are disjoint from the prefix copy.
-            // [NO-TAIL-GUARD] Without a main tail there is no copy||tail
-            // parallelism; keep the legacy whole-buffer fill instead.
-            dynamicTailFill = true;
-            if (getConstantIntValue(mstate.dims.back()).has_value()) {
-              // [CI-SAFE] Any static (compile-time) unaligned mask keeps the
-              // legacy whole-buffer fill: the stock CI NPUIR neither claims
-              // the deferred linalg.fill writers (94a85ee67 is lm4-only)
-              // nor executes the unrolled single-trip head fill
-              // (device-verified 12-05/07: the -8192 marker scan shows the
-              // unrolled head VF writes nothing while the looped main-tail
-              // VF does). The 3-segment form stays dormant until the NPUIR
-              // side ships in the CI compiler.
-              // [STATIC-UNALIGNED-DEFER] 2026-12-10: env-gated opt-in
-              // (rank-1 only): route static-unaligned masks through the v5
-              // deferred path — tensor head (builder-inferred types) +
-              // tagged tail. staticUnaligned stays FALSE so the head-early
-              // path stays dormant and the head is emitted exactly once by
-              // toTensorAndReplaceWithHeadTensorFill. Default off: stock CI
-              // NPUIR does not claim the deferred fill writers.
-              tailFillEligible = staticUnalignedDeferEnabled() &&
-                                 bufTy.getRank() == 1;
-              (void)tailFillHasNoMainTail(
-                  *getConstantIntValue(mstate.dims.back()),
-                  bufTy.getShape().back(),
-                  bufTy.getElementType().getIntOrFloatBitWidth());
-            } else {
-              staticUnaligned = true;
-              tailFillEligible = true;
-            }
-          } else if (allZeroOffset && shapeOk && rankOk && !allFull &&
-                     !deinterleaveCandidate && staticCostOk &&
-                     !bf16ReductionConsumed && !hasValidDiscreteLoop &&
-                     dynamicTailFillEligible(allocOp) &&
-                     !tailFillCompileTimeFullTile(ptr, bufTy)) {
-            // [TAIL-FILL-DYN] relax the static-dims gate: rank-1 with a
-            // runtime last-dim prefix (e.g. col < n_cols) defers the fill
-            // through the 3-segment dynamic form instead of falling back to
-            // the whole-buffer fill guarded by scf.if.
-            dynamicTailFill = true;
-            tailFillEligible = true;
-            // [TAIL-FILL] Clamp the runtime valid extent to the padded size so
-            // a malformed mask (valid > padded) can never produce an
-            // out-of-bounds copy. The clamped value is the single SSA used by
-            // copy / head / tail, preserving the GSS adjacency proof.
-            if (auto v = mstate.dims.back().dyn_cast<Value>()) {
-              if (!v.getType().isIndex())
-                v = rewriter.create<arith::IndexCastOp>(
-                    loc, rewriter.getIndexType(), v);
-              Value paddedC = rewriter.create<arith::ConstantOp>(
-                  loc,
-                  rewriter.getIndexAttr(bufTy.getDimSize(bufTy.getRank() - 1)));
-              mstate.dims.back() =
-                  rewriter.create<arith::MinUIOp>(loc, v, paddedC).getResult();
-              // [B-6] the emitter must reuse THIS SSA (no second clamp) so the
-              // copy end and the align-up start are comparable in ValueBounds.
-              tailFillValidClamped = true;
             }
           }
         }
       }
-      // Prefer the allocation's pre-existing padding (discrete-loop
-      // accumulator pre-fill) over a deferred strip fill: re-filling the
-      // complement of an already-filled buffer is pure overhead. Keep row
-      // fills for the deinterleave consumer.
-      if (tailFillEligible &&
-          !samePaddingValue(reusablePadding, scalarOther)) {
+      if (tailFillEligible) {
         deferredTailFillOther = scalarOther;
       } else if (mayDeinterleave ||
                  !samePaddingValue(reusablePadding, scalarOther)) {
@@ -1547,7 +1162,8 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
   //
   // The basis is that last dimension range comparison would generate
   // unaccepted discontinuous mask.
-  if (!tensorOtherBase && !deferredTailFillOther && mayDeinterleave &&      succeeded(DeinterleaveStatusWithMaskOptimization(
+  if (!tensorOtherBase && !deferredTailFillOther && mayDeinterleave &&
+      succeeded(DeinterleaveStatusWithMaskOptimization(
           op, ptr, rewriter, mstate, allocOp, writebackDest)))
     return success();
 
@@ -1558,30 +1174,41 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
     return failure();
   } else {
     if (mstate.isMemrefSubviewValid(ptr, rewriter)) {
+      if (deferredTailFillOther && dynamicTailFill) {
+        Value rawV = cast<Value>(mstate.dims[0]);
+        if (!rawV.getType().isIndex())
+          rawV = rewriter.create<arith::IndexCastOp>(
+              loc, rewriter.getIndexType(), rawV);
+        Value paddedIdx;
+        auto getPaddedIdx = [&]() {
+          if (!paddedIdx)
+            paddedIdx =
+                rewriter.create<arith::ConstantIndexOp>(loc, tailFillPadded);
+          return paddedIdx;
+        };
+        if (isAlreadySignedClampedTo(rawV, tailFillPadded)) {
+          dynV = rawV;
+        } else {
+          Value zeroIdx = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+          dynV = rewriter.create<arith::MinSIOp>(
+              loc, rewriter.create<arith::MaxSIOp>(loc, rawV, zeroIdx),
+              getPaddedIdx());
+        }
+        Value kMinusOne =
+            rewriter.create<arith::ConstantIndexOp>(loc, tailFillAlignK - 1);
+        Value negKMask =
+            rewriter.create<arith::ConstantIndexOp>(loc, -tailFillAlignK);
+        dynU = rewriter.create<arith::AndIOp>(
+            loc, rewriter.create<arith::AddIOp>(loc, dynV, kMinusOne),
+            negKMask);
+        dynH = (tailFillPadded % tailFillAlignK == 0)
+                   ? dynU
+                   : rewriter.create<arith::MinSIOp>(loc, dynU, getPaddedIdx())
+                         .getResult();
+        mstate.dims[0] = dynV;
+      }
       memref::SubViewOp srcSubView = mstate.getSubview(ptr, loc, rewriter);
       memref::SubViewOp dstSubView = mstate.getSubview(allocOp, loc, rewriter);
-      // [HEAD-EARLY] Static unaligned mask: emit the head from an aligned
-      // base BEFORE the copy, so the NPUIR vectorizer keeps a real vector
-      // store (vstsx1). The [alignDown, validVal) overlap is harmless: the
-      // copy that follows overwrites it with source data.
-      if (deferredTailFillOther && staticUnaligned) {
-        auto headValid = mstate.dims.back();
-        Value hv;
-        if (isa<Attribute>(headValid)) {
-          hv = rewriter.create<arith::ConstantOp>(
-              loc, cast<IntegerAttr>(cast<Attribute>(headValid)));
-        } else {
-          hv = cast<Value>(headValid);
-        }
-        if (!hv.getType().isIndex())
-          hv = rewriter.create<arith::IndexCastOp>(
-              loc, rewriter.getIndexType(), hv);
-        auto bufTy0 = mlir::cast<MemRefType>(allocOp.getType());
-        const unsigned eBits =
-            bufTy0.getElementType().getIntOrFloatBitWidth();
-        emitStaticHeadEarly(rewriter, loc, deferredTailFillOther, allocOp, hv,
-                            bufTy0.getShape().back(), eBits);
-      }
       MemRefType dstSubViewType = mlir::cast<MemRefType>(dstSubView.getType());
 
       auto [srcStrides, srcOffset] = dstSubViewType.getStridesAndOffset();
@@ -1593,33 +1220,28 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
       auto copyOp = rewriter.create<memref::CopyOp>(loc, srcSubView, castOp);
       propagateWasBoolToInt8Attr(op.getOperation(), copyOp.getOperation(),
                                  rewriter);
-      // [TAIL-FILL] tail-only fill AFTER the copy: [0, valid) and
-      // [valid, padded) are disjoint, so MTE2(copy) and V(fill) carry no
-      // ordering dependency and the downstream sync solver may overlap
-      // them.
       if (deferredTailFillOther) {
         if (dynamicTailFill) {
-          // [V5-HEAD-TENSOR] The rank-1 narrow head [valid, alignUp) is
-          // filled in TENSOR space at the replacement (B-form extract/fill/
-          // insert): the narrow memref segment never writes in loop context
-          // on this stack (fill-probe matrix 12-09, Bug A). Skip it here;
-          // the aligned main tail keeps the deferred tagged form (its
-          // writes are reliable and carry the copy-parallelism win).
-          const bool headViaTensor =
-              mlir::cast<MemRefType>(allocOp.getType()).getRank() == 1;
-          fillTailWithOtherDynamicScenario(
-              deferredTailFillOther, allocOp, mstate.dims, rewriter,
-              staticUnaligned || headViaTensor, tailFillValidClamped);
+          fillDynamic1DMainTailWithOther(deferredTailFillOther, allocOp, dynU,
+                                         tailFillPadded, rewriter);
+        } else {
+          if (staticMainTailStart < tailFillPadded) {
+            fillStatic1DTailWithOther(deferredTailFillOther, allocOp,
+                                      staticMainTailStart, tailFillPadded,
+                                      rewriter);
+          }
+          if (staticScalarHeadStart < staticScalarHeadEnd) {
+            fillStatic1DScalarHeadWithOther(deferredTailFillOther, allocOp,
+                                            staticScalarHeadStart,
+                                            staticScalarHeadEnd, rewriter);
+          }
         }
-        else
-          fillTailWithOtherForMaskScenario(deferredTailFillOther, allocOp,
-                                           mstate.dims, rewriter);
       }
     } else if (deferredTailFillOther) {
-      // [TAIL-FILL] fallback: subview invalid => no copy will be emitted;
-      // keep the legacy whole-buffer fill so semantics are unchanged.
       fillTensorWithOtherForMaskScenario(deferredTailFillOther, allocOp,
                                          mstate.dims, rewriter);
+      deferredTailFillOther = Value{};
+      dynamicTailFill = false;
     }
 
     if (mayImplicitTransposeWithLastAxis &&
@@ -1636,16 +1258,9 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
   }
 
   if (!tensorOtherBase) {
-    if (deferredTailFillOther && dynamicTailFill &&
-        mlir::cast<MemRefType>(allocOp.getType()).getRank() == 1) {
-      // [V5-HEAD-TENSOR] head [valid, alignUp) via tensor-space fill,
-      // emitted AFTER the deferred tail fill so the to_tensor view sees
-      // copy + tail. The insert range is disjoint from both the copy
-      // [0, valid) and the tail [alignUp, padded), and the SSA value
-      // chain (to_tensor -> extract -> fill -> insert) is a hard
-      // dependency the scheduler cannot reorder.
+    if (deferredTailFillOther && dynamicTailFill) {
       return this->toTensorAndReplaceWithHeadTensorFill(
-          op, tensorType, allocOp, deferredTailFillOther, mstate.dims,
+          op, tensorType, allocOp, deferredTailFillOther, dynV, dynH,
           mayImplicitTransposeWithLastAxis, loc, rewriter);
     }
     return this->toTensorAndReplace(op, tensorType, allocOp,
