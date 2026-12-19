@@ -312,115 +312,6 @@ static bool staticUnalignedDeferEnabled() {
   return enabled;
 }
 
-static bool tensorFillEligible(MemRefType bufTy, ArrayRef<OpFoldResult> maskDim) {
-  if (!bufTy || !bufTy.hasStaticShape())
-    return false;
-  if (maskDim.size() != static_cast<size_t>(bufTy.getRank()))
-    return false;
-  // last dim static padded, all other dims fully valid (size == shape)
-  for (int64_t d = 0; d < bufTy.getRank() - 1; ++d) {
-    if (!isConstantIntValue(maskDim[d], bufTy.getShape()[d]))
-      return false;
-  }
-  if (!isConstantIntValue(maskDim.back(), 0) &&
-      !getConstantIntValue(maskDim.back()).has_value())
-    return false; // runtime valid is fine; static offset 0 required on others
-  if (auto c = getConstantIntValue(maskDim.back())) {
-    if (*c >= bufTy.getShape().back())
-      return false;
-  }
-  // [CI-SAFE-TF] 2026-12-10: a static last-dim must be 32B-aligned for the
-  // tensor-space fill. toTensorAndReplaceWithTensorFill hand-builds the
-  // slice type (slType) and crashes the TritonToLinalg pipeline on static
-  // unaligned constants (lng fwd D=1199: "expected type to be
-  // 'tensor<?xf16>' ... size mismatch"), and its [0, valid) slice geometry
-  // fills the wrong region. Route static-unaligned masks to the legacy
-  // whole-buffer fill.
-  if (auto c = getConstantIntValue(maskDim.back())) {
-    unsigned bits = bufTy.getElementType().getIntOrFloatBitWidth();
-    if (bits >= 8 && bits % 8 == 0) {
-      int64_t elemsPer32B = 32 / (bits / 8);
-      if (*c % elemsPer32B != 0)
-        return false;
-    }
-  }
-  return true;
-}
-
-static RankedTensorType slType(RankedTensorType t, ArrayRef<OpFoldResult> sizes) {
-  SmallVector<int64_t> shape;
-  for (auto s : sizes) {
-    if (auto c = getConstantIntValue(s))
-      shape.push_back(*c);
-    else
-      shape.push_back(ShapedType::kDynamic);
-  }
-  return RankedTensorType::get(shape, t.getElementType());
-}
-
-// [TENSOR-FILL]
-
-LogicalResult LoadConverter::toTensorAndReplaceWithTensorFill(
-    triton::LoadOp &op, RankedTensorType &tensorType, Value localMem,
-    Value other, ArrayRef<OpFoldResult> maskDim,
-    bool mayImplicitTransposeWithLastAxis, const Location &loc,
-    ConversionPatternRewriter &rewriter) const {
-  const int64_t rank = tensorType.getRank();
-  const int64_t padded = tensorType.getShape().back();
-  // valid size of the last dim (may be a constant attribute or a value).
-  Value validVal;
-  if (isa<Attribute>(maskDim.back())) {
-    validVal = rewriter.create<arith::ConstantOp>(
-        loc, cast<IntegerAttr>(cast<Attribute>(maskDim.back())));
-  } else {
-    validVal = cast<Value>(maskDim.back());
-  }
-  if (!validVal.getType().isIndex())
-    validVal = rewriter.create<arith::IndexCastOp>(
-        loc, rewriter.getIndexType(), validVal);
-  Value paddedVal =
-      rewriter.create<arith::ConstantOp>(loc, rewriter.getIndexAttr(padded));
-  Value needFill = rewriter.create<arith::CmpIOp>(
-      loc, arith::CmpIPredicate::slt, validVal, paddedVal);
-
-  Value t = rewriter.create<bufferization::ToTensorOp>(loc, tensorType,
-                                                       localMem, true, true);
-  auto ifOp = rewriter.create<scf::IfOp>(loc, TypeRange{tensorType}, needFill,
-                                         /*withElseRegion=*/true);
-  // then region: extract_slice [0..V, tail] -> fill -> insert_slice -> yield
-  {
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
-    SmallVector<OpFoldResult> offs(rank, rewriter.getIndexAttr(0));
-    SmallVector<OpFoldResult> sizes;
-    for (int64_t d = 0; d < rank - 1; ++d)
-      sizes.push_back(rewriter.getIndexAttr(tensorType.getShape()[d]));
-    sizes.push_back(validVal);
-    SmallVector<OpFoldResult> strides(rank, rewriter.getIndexAttr(1));
-    auto sl = rewriter.create<tensor::ExtractSliceOp>(loc, slType(tensorType, sizes),
-                                                      t, offs, sizes, strides);
-    auto filled = rewriter.create<linalg::FillOp>(loc, ValueRange{other},
-                                                  ValueRange{sl.getResult()});
-    auto ins = rewriter.create<tensor::InsertSliceOp>(
-        loc, filled.getResult(0), t, offs, sizes, strides);
-    rewriter.create<scf::YieldOp>(loc, ins.getResult());
-  }
-  // else region: yield t
-  {
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPointToStart(&ifOp.getElseRegion().front());
-    rewriter.create<scf::YieldOp>(loc, t);
-  }
-  ifOp->setAttr("hivm.unlikely_condition", rewriter.getUnitAttr());
-
-  if (mayImplicitTransposeWithLastAxis) {
-    auto markOp = rewriter.create<annotation::MarkOp>(loc, ifOp.getResult(0));
-    markOp->setAttr(MayImplicitTransposeWithLastAxisTAG,
-                    UnitAttr::get(rewriter.getContext()));
-  }
-  rewriter.replaceOp(op, ifOp.getResult(0));
-  return success();}
-
 LogicalResult LoadConverter::toTensorAndReplace(
     triton::LoadOp &op, RankedTensorType &tensorType, Value localMem,
     bool mayImplicitTransposeWithLastAxis, const Location &loc,
@@ -1447,10 +1338,6 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
   Value tensorOtherBase;
   Value deferredTailFillOther;  // [TAIL-FILL] non-null => fill deferred to
                                 // after the copy op
-  Value deferredTensorFillOther; // [TENSOR-FILL] non-null => fill the padding
-                                // in tensor space after the copy (instead of
-                                // the whole-buffer memref fill before it).
-                                // after the copy op
   bool dynamicTailFill = false; // [TAIL-FILL-DYN] use the 3-segment form
   bool staticUnaligned = false; // [TAIL-FILL] static mask, not 32B-aligned
                                 // (Branch 2): head is emitted early from an
@@ -1624,29 +1511,15 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
       // accumulator pre-fill) over a deferred strip fill: re-filling the
       // complement of an already-filled buffer is pure overhead. Keep row
       // fills for the deinterleave consumer.
-      // [TENSOR-FILL-FORCE] TRITON_TENSOR_FILL=1 forces the tensor-space
-      // fill path (copy-first + extract_slice/fill/insert_slice) even when
-      // the deferred memref fill is eligible, for A/B/C ablation.
-      const bool forceTensorFill = [] {
-        const char *e = std::getenv("TRITON_TENSOR_FILL");
-        return e && e[0] == '1';
-      }();
-      if (tailFillEligible && !forceTensorFill &&
+      if (tailFillEligible &&
           !samePaddingValue(reusablePadding, scalarOther)) {
         deferredTailFillOther = scalarOther;
-      } else if ((!samePaddingValue(reusablePadding, scalarOther)) &&
-                 (!mayDeinterleave || forceTensorFill) &&
-                 tensorFillEligible(
-                     dyn_cast<MemRefType>(allocOp.getType()), mstate.dims)) {
-        // [TENSOR-FILL] Legacy whole-buffer fill (fill all, then copy) is
-        // replaced by copy-first + tensor-space padding fill, so the fill
-        // only covers [valid, padded) instead of the whole buffer.
-        deferredTensorFillOther = scalarOther;
       } else if (mayDeinterleave ||
                  !samePaddingValue(reusablePadding, scalarOther)) {
         fillTensorWithOtherForMaskScenario(scalarOther, allocOp, mstate.dims,
                                            rewriter);
-      }    } else if (isa<RankedTensorType>(other.getType())) {
+      }
+    } else if (isa<RankedTensorType>(other.getType())) {
       tensorOtherBase = other;
     } else {
       return rewriter.notifyMatchFailure(
@@ -1711,7 +1584,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
       // [valid, padded) are disjoint, so MTE2(copy) and V(fill) carry no
       // ordering dependency and the downstream sync solver may overlap
       // them.
-      if (deferredTailFillOther && !deferredTensorFillOther) {
+      if (deferredTailFillOther) {
         if (dynamicTailFill) {
           // [V5-HEAD-TENSOR] The rank-1 narrow head [valid, alignUp) is
           // filled in TENSOR space at the replacement (B-form extract/fill/
@@ -1729,7 +1602,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
           fillTailWithOtherForMaskScenario(deferredTailFillOther, allocOp,
                                            mstate.dims, rewriter);
       }
-    } else if (deferredTailFillOther && !deferredTensorFillOther) {
+    } else if (deferredTailFillOther) {
       // [TAIL-FILL] fallback: subview invalid => no copy will be emitted;
       // keep the legacy whole-buffer fill so semantics are unchanged.
       fillTensorWithOtherForMaskScenario(deferredTailFillOther, allocOp,
@@ -1749,10 +1622,6 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
     }
   }
 
-  if (!tensorOtherBase && deferredTensorFillOther)
-    return this->toTensorAndReplaceWithTensorFill(
-        op, tensorType, allocOp, deferredTensorFillOther, mstate.dims,
-        mayImplicitTransposeWithLastAxis, loc, rewriter);
   if (!tensorOtherBase) {
     if (deferredTailFillOther && dynamicTailFill &&
         mlir::cast<MemRefType>(allocOp.getType()).getRank() == 1) {

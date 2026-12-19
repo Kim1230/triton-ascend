@@ -63,15 +63,6 @@ private:
   void propagateWasBoolToInt8Attr(Operation *srcLoadOp, Operation *dstOp,
                                   PatternRewriter &rewriter) const;
 
-  // [TENSOR-FILL] Replace the load with a tensor whose padding region is
-  // filled in TENSOR space (extract_slice -> linalg.fill -> insert_slice)
-  // after the prefix copy, instead of a whole-buffer memref fill before it.
-  // Only the last dim may have a dynamic prefix; other dims are full.
-  LogicalResult toTensorAndReplaceWithTensorFill(
-      triton::LoadOp &op, RankedTensorType &tensorType, Value localMem,
-      Value other, ArrayRef<OpFoldResult> maskDim,
-      bool mayImplicitTransposeWithLastAxis, const Location &loc,
-      ConversionPatternRewriter &rewriter) const;
   // [V5-HEAD-TENSOR] copy + deferred tail + tensor-space head fill
   // ([valid, alignUp)) replacement for the rank-1 dynamic deferred path.
   LogicalResult toTensorAndReplaceWithHeadTensorFill(
