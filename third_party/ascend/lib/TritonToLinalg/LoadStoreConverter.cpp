@@ -320,50 +320,80 @@ void LoadConverter::propagateWasBoolToInt8Attr(
 
 // [V5-HEAD-TENSOR] Replace the masked load with copy + deferred aligned tail
 // (memref, already emitted) + a TENSOR-space fill of the narrow head
-// [validClamped, headEnd), reusing the exact SSA endpoints already built for
-// the prefix copy and aligned main tail.
+// [validClamped, headEnd). The head is guarded by the precomputed `notFull`
+// (validClamped < padded) so a full block pays only the branch; inside, the
+// misalignment test (validClamped % K != 0) guards the actual fill and the
+// alignUp/min endpoints are computed only when a head is really emitted.
 LogicalResult LoadConverter::toTensorAndReplaceWithHeadTensorFill(
     triton::LoadOp &op, RankedTensorType &tensorType, Value localMem,
-    Value other, Value validClamped, Value headEnd,
-    bool mayImplicitTransposeWithLastAxis, const Location &loc,
-    ConversionPatternRewriter &rewriter) const {
+    Value other, Value validClamped, Value notFull, int64_t alignK,
+    int64_t padded, bool mayImplicitTransposeWithLastAxis,
+    const Location &loc, ConversionPatternRewriter &rewriter) const {
   Value t = rewriter.create<bufferization::ToTensorOp>(loc, tensorType,
                                                        localMem, true, true);
-  Value needHead = rewriter.create<arith::CmpIOp>(
-      loc, arith::CmpIPredicate::slt, validClamped, headEnd);
-  auto ifOp = rewriter.create<scf::IfOp>(loc, TypeRange{tensorType}, needHead,
-                                         /*withElseRegion=*/true);
+  auto outerIf = rewriter.create<scf::IfOp>(loc, TypeRange{tensorType}, notFull,
+                                            /*withElseRegion=*/true);
   {
     OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
-    Value headSize =
-        rewriter.create<arith::SubIOp>(loc, headEnd, validClamped);
-    SmallVector<OpFoldResult> offs{validClamped};
-    SmallVector<OpFoldResult> sizes{headSize};
-    SmallVector<OpFoldResult> strides{rewriter.getIndexAttr(1)};
-    auto sl = rewriter.create<tensor::ExtractSliceOp>(loc, t, offs, sizes,
-                                                      strides);
-    auto filled = rewriter.create<linalg::FillOp>(loc, ValueRange{other},
-                                                  ValueRange{sl.getResult()});
-    auto ins = rewriter.create<tensor::InsertSliceOp>(
-        loc, filled.getResult(0), t, offs, sizes, strides);
-    rewriter.create<scf::YieldOp>(loc, ins.getResult());
+    rewriter.setInsertionPointToStart(&outerIf.getThenRegion().front());
+    Value kMinusOne = rewriter.create<arith::ConstantIndexOp>(loc, alignK - 1);
+    Value misalign = rewriter.create<arith::AndIOp>(loc, validClamped,
+                                                    kMinusOne);
+    Value zeroIdx = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+    Value needHead = rewriter.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::ne, misalign, zeroIdx);
+    auto ifOp = rewriter.create<scf::IfOp>(loc, TypeRange{tensorType}, needHead,
+                                           /*withElseRegion=*/true);
+    {
+      OpBuilder::InsertionGuard guard2(rewriter);
+      rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
+      Value negKMask = rewriter.create<arith::ConstantIndexOp>(loc, -alignK);
+      Value headEnd = rewriter.create<arith::AndIOp>(
+          loc, rewriter.create<arith::AddIOp>(loc, validClamped, kMinusOne),
+          negKMask);
+      if (padded % alignK != 0) {
+        Value paddedIdx = rewriter.create<arith::ConstantIndexOp>(loc, padded);
+        headEnd = rewriter.create<arith::MinSIOp>(loc, headEnd, paddedIdx)
+                      .getResult();
+      }
+      Value headSize = rewriter.create<arith::SubIOp>(loc, headEnd,
+                                                     validClamped);
+      SmallVector<OpFoldResult> offs{validClamped};
+      SmallVector<OpFoldResult> sizes{headSize};
+      SmallVector<OpFoldResult> strides{rewriter.getIndexAttr(1)};
+      auto sl = rewriter.create<tensor::ExtractSliceOp>(loc, t, offs, sizes,
+                                                        strides);
+      auto filled = rewriter.create<linalg::FillOp>(loc, ValueRange{other},
+                                                    ValueRange{sl.getResult()});
+      auto ins = rewriter.create<tensor::InsertSliceOp>(
+          loc, filled.getResult(0), t, offs, sizes, strides);
+      rewriter.create<scf::YieldOp>(loc, ins.getResult());
+    }
+    {
+      OpBuilder::InsertionGuard guard2(rewriter);
+      rewriter.setInsertionPointToStart(&ifOp.getElseRegion().front());
+      rewriter.create<scf::YieldOp>(loc, t);
+    }
+    ifOp->setAttr("hivm.unlikely_condition", rewriter.getUnitAttr());
+    rewriter.create<scf::YieldOp>(loc, ifOp.getResult(0));
   }
   {
     OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPointToStart(&ifOp.getElseRegion().front());
+    rewriter.setInsertionPointToStart(&outerIf.getElseRegion().front());
     rewriter.create<scf::YieldOp>(loc, t);
   }
-  ifOp->setAttr("hivm.unlikely_condition", rewriter.getUnitAttr());
+  outerIf->setAttr("hivm.unlikely_condition", rewriter.getUnitAttr());
 
-  propagateWasBoolToInt8Attr(op.getOperation(), ifOp.getOperation(), rewriter);
+  propagateWasBoolToInt8Attr(op.getOperation(), outerIf.getOperation(),
+                             rewriter);
 
   if (mayImplicitTransposeWithLastAxis) {
-    auto markOp = rewriter.create<annotation::MarkOp>(loc, ifOp.getResult(0));
+    auto markOp =
+        rewriter.create<annotation::MarkOp>(loc, outerIf.getResult(0));
     markOp->setAttr(MayImplicitTransposeWithLastAxisTAG,
                     UnitAttr::get(rewriter.getContext()));
   }
-  rewriter.replaceOp(op, ifOp.getResult(0));
+  rewriter.replaceOp(op, outerIf.getResult(0));
   return success();
 }
 void LoadConverter::fillTensorWithOtherForMaskScenario(
@@ -448,31 +478,85 @@ static void fillStatic1DScalarHeadWithOther(
                                    ValueRange{loop.getInductionVar()});
 }
 
-// [TAIL-FILL-DYN] Emit dynamic 32B-aligned rank-1 main tail [alignRaw, padded)
-// guarded by `alignRaw < padded`. Skipping an outer `min(alignRaw, padded)`
-// clamp both avoids 0-length VF launches (e.g. V=127, P=128 -> alignRaw=128)
-// and gives GSS an unclamped power-of-two align_up start so MTE2 || PIPE_V
-// overlap works without needing ValueBounds support on arith.minsi.
+// [TAIL-FILL-DYN] Emit dynamic 32B-aligned rank-1 main tail [alignUp(V), P).
+// The whole tail is guarded by the precomputed `notFull` (V < padded) so a
+// full block pays only the branch, with no alignUp arithmetic on the
+// straight-line path. Inside, `validClamped <= c1` (c1 = K*((P-1)/K), the
+// largest multiple of K below P; equals P-K when P % K == 0) decides the
+// main tail, and `alignRaw` is computed only when a fill is actually
+// emitted. Skipping an outer `min(alignRaw, padded)` clamp both avoids
+// 0-length VF launches (e.g. V=127, P=128 -> alignRaw=128) and gives GSS an
+// unclamped power-of-two align_up start so MTE2 || PIPE_V overlap works
+// without needing ValueBounds support on arith.minsi.
 static void
-fillDynamic1DMainTailWithOther(Value other, Value localMem, Value alignRaw,
-                               int64_t padded,
+fillDynamic1DMainTailWithOther(Value other, Value localMem,
+                               Value validClamped, Value notFull,
+                               int64_t alignK, int64_t padded,
                                ConversionPatternRewriter &rewriter) {
   auto loc = localMem.getLoc();
-  Value paddedIdx = rewriter.create<arith::ConstantIndexOp>(loc, padded);
-  Value needMainTail = rewriter.create<arith::CmpIOp>(
-      loc, arith::CmpIPredicate::slt, alignRaw, paddedIdx);
-  auto tailIf = rewriter.create<scf::IfOp>(loc, needMainTail);
+  auto outerIf = rewriter.create<scf::IfOp>(loc, notFull);
   {
     OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPointToStart(&tailIf.getThenRegion().front());
-    Value tailSize = rewriter.create<arith::SubIOp>(loc, paddedIdx, alignRaw);
-    auto tailSv = rewriter.create<memref::SubViewOp>(
-        loc, localMem, ArrayRef<OpFoldResult>{alignRaw},
-        ArrayRef<OpFoldResult>{tailSize},
-        ArrayRef<OpFoldResult>{rewriter.getIndexAttr(1)});
-    rewriter.create<linalg::FillOp>(loc, ValueRange{other},
-                                    ValueRange{tailSv.getResult()});
+    rewriter.setInsertionPointToStart(&outerIf.getThenRegion().front());
+    Value c1Idx = rewriter.create<arith::ConstantIndexOp>(
+        loc, alignK * ((padded - 1) / alignK));
+    Value needMainTail = rewriter.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::sle, validClamped, c1Idx);
+    auto tailIf = rewriter.create<scf::IfOp>(loc, needMainTail);
+    {
+      OpBuilder::InsertionGuard guard2(rewriter);
+      rewriter.setInsertionPointToStart(&tailIf.getThenRegion().front());
+      Value kMinusOne =
+          rewriter.create<arith::ConstantIndexOp>(loc, alignK - 1);
+      Value negKMask = rewriter.create<arith::ConstantIndexOp>(loc, -alignK);
+      Value alignRaw = rewriter.create<arith::AndIOp>(
+          loc, rewriter.create<arith::AddIOp>(loc, validClamped, kMinusOne),
+          negKMask);
+      Value paddedIdx = rewriter.create<arith::ConstantIndexOp>(loc, padded);
+      Value tailSize = rewriter.create<arith::SubIOp>(loc, paddedIdx, alignRaw);
+      auto tailSv = rewriter.create<memref::SubViewOp>(
+          loc, localMem, ArrayRef<OpFoldResult>{alignRaw},
+          ArrayRef<OpFoldResult>{tailSize},
+          ArrayRef<OpFoldResult>{rewriter.getIndexAttr(1)});
+      rewriter.create<linalg::FillOp>(loc, ValueRange{other},
+                                      ValueRange{tailSv.getResult()});
+    }
   }
+}
+
+// [TAIL-FILL-DYN] Compile-time full-tile detection (restored P3): if the
+// SOURCE tensor's last dim (N_COLS) is a compile-time constant AND is
+// divisible by the padded buffer's last dim (BLOCK), every strip is provably
+// full (V == P). Skip the dynamic branch entirely - no clamp / alignUp /
+// scf.if / flag overhead is emitted. When the base memref is dynamic
+// (`memref<?xT>`), prefer the static extent carried by the reinterpret_cast
+// itself (`sizes: [1, N]`).
+static bool tailFillCompileTimeFullTile(Value ptr, MemRefType bufTy) {
+  if (bufTy.getRank() == 0)
+    return false;
+  int64_t bufLast = bufTy.getShape().back();
+  if (bufLast == ShapedType::kDynamic || bufLast <= 0)
+    return false;
+  Value src = ptr;
+  for (int i = 0; i < 4; ++i) {
+    auto cast =
+        dyn_cast_or_null<memref::ReinterpretCastOp>(src.getDefiningOp());
+    if (!cast)
+      break;
+    auto sizes = cast.getMixedSizes();
+    if (!sizes.empty()) {
+      if (auto c = getConstantIntValue(sizes.back()))
+        return *c % bufLast == 0;
+    }
+    src = cast.getSource();
+  }
+  auto srcTy = dyn_cast<MemRefType>(src.getType());
+  if (!srcTy || srcTy.getRank() == 0)
+    return false;
+  int64_t srcLast = srcTy.getShape().back();
+  if (srcLast == ShapedType::kDynamic)
+    return false;
+  return srcLast % bufLast == 0;
 }
 
 static bool isProvenSignedNonNeg(Value v, unsigned depth = 0) {
@@ -1084,8 +1168,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
   int64_t tailFillPadded = 0;
   int64_t tailFillAlignK = 0;
   Value dynV;
-  Value dynU;
-  Value dynH;
+  Value dynNotFull;
   if (other) {
     auto scalarOther =
         mlir::ConverterUtils::getScalarValue(other, loc, rewriter);
@@ -1132,7 +1215,8 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
                     staticScalarHeadEnd = std::min(alignUp, padded);
                   }
                 }
-              } else if (isa<Value>(mstate.dims[0])) {
+              } else if (isa<Value>(mstate.dims[0]) &&
+                         !tailFillCompileTimeFullTile(ptr, bufTy)) {
                 tailFillEligible = true;
                 dynamicTailFill = true;
               }
@@ -1194,17 +1278,8 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
               loc, rewriter.create<arith::MaxSIOp>(loc, rawV, zeroIdx),
               getPaddedIdx());
         }
-        Value kMinusOne =
-            rewriter.create<arith::ConstantIndexOp>(loc, tailFillAlignK - 1);
-        Value negKMask =
-            rewriter.create<arith::ConstantIndexOp>(loc, -tailFillAlignK);
-        dynU = rewriter.create<arith::AndIOp>(
-            loc, rewriter.create<arith::AddIOp>(loc, dynV, kMinusOne),
-            negKMask);
-        dynH = (tailFillPadded % tailFillAlignK == 0)
-                   ? dynU
-                   : rewriter.create<arith::MinSIOp>(loc, dynU, getPaddedIdx())
-                         .getResult();
+        dynNotFull = rewriter.create<arith::CmpIOp>(
+            loc, arith::CmpIPredicate::slt, dynV, getPaddedIdx());
         mstate.dims[0] = dynV;
       }
       memref::SubViewOp srcSubView = mstate.getSubview(ptr, loc, rewriter);
@@ -1222,7 +1297,8 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
                                  rewriter);
       if (deferredTailFillOther) {
         if (dynamicTailFill) {
-          fillDynamic1DMainTailWithOther(deferredTailFillOther, allocOp, dynU,
+          fillDynamic1DMainTailWithOther(deferredTailFillOther, allocOp, dynV,
+                                         dynNotFull, tailFillAlignK,
                                          tailFillPadded, rewriter);
         } else {
           if (staticMainTailStart < tailFillPadded) {
@@ -1260,8 +1336,9 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
   if (!tensorOtherBase) {
     if (deferredTailFillOther && dynamicTailFill) {
       return this->toTensorAndReplaceWithHeadTensorFill(
-          op, tensorType, allocOp, deferredTailFillOther, dynV, dynH,
-          mayImplicitTransposeWithLastAxis, loc, rewriter);
+          op, tensorType, allocOp, deferredTailFillOther, dynV, dynNotFull,
+          tailFillAlignK, tailFillPadded, mayImplicitTransposeWithLastAxis,
+          loc, rewriter);
     }
     return this->toTensorAndReplace(op, tensorType, allocOp,
                                     mayImplicitTransposeWithLastAxis, loc,

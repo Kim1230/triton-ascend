@@ -67,9 +67,9 @@ private:
   // ([validClamped, headEnd)) replacement for the rank-1 dynamic deferred path.
   LogicalResult toTensorAndReplaceWithHeadTensorFill(
       triton::LoadOp &op, RankedTensorType &tensorType, Value localMem,
-      Value other, Value validClamped, Value headEnd,
-      bool mayImplicitTransposeWithLastAxis, const Location &loc,
-      ConversionPatternRewriter &rewriter) const;
+      Value other, Value validClamped, Value notFull, int64_t alignK,
+      int64_t padded, bool mayImplicitTransposeWithLastAxis,
+      const Location &loc, ConversionPatternRewriter &rewriter) const;
   LogicalResult toTensorAndReplace(triton::LoadOp &op,
                                    RankedTensorType &tensorType, Value localMem,
                                    bool mayImplicitTransposeWithLastAxis,
