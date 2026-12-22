@@ -119,32 +119,48 @@ module attributes {hacc.target = #hacc.target<"Ascend910_9382">} {
 
 // -----
 
-// 1D dynamic prefix mask: single signed clamp V, unclamped 32B align-up U,
-// scf.if (U < P) main tail fill, and scf.if (V < U) tensor narrow head fill.
+// A full block skips both align-ups. The main tail and narrow head have
+// different guards so only the narrow head has to wait for the copy.
 // CHECK-LABEL: func.func @_triton_1d_dynamic_masked_load
 // CHECK: %[[ALLOC:.*]] = memref.alloc() : memref<128xf16>
 // CHECK: %[[V0:.*]] = arith.maxsi
-// CHECK: %[[V:.*]] = arith.minsi %[[V0]],
-// CHECK: %[[VBIAS:.*]] = arith.addi %[[V]],
-// CHECK: %[[U:.*]] = arith.andi %[[VBIAS]],
-// CHECK-NOT: arith.minui
+// CHECK: %[[V:.*]] = arith.minsi %[[V0]], %c128
+// CHECK-NOT: arith.addi %[[V]],
+// CHECK: %[[NOT_FULL:.*]] = arith.cmpi slt, %[[V]], %c128
+// CHECK-NOT: linalg.fill
+// CHECK-NOT: arith.addi %[[V]],
 // CHECK: memref.copy
-// CHECK: %[[NEED_TAIL:.*]] = arith.cmpi slt, %[[U]],
+// CHECK-NOT: scf.if
+// CHECK-NOT: arith.addi %[[V]],
+// CHECK: %[[NEED_TAIL:.*]] = arith.cmpi sle, %[[V]], %c112
+// CHECK-NOT: scf.if
+// CHECK-NOT: arith.addi %[[V]],
 // CHECK: scf.if %[[NEED_TAIL]] {
-// CHECK:   %[[TSZ:.*]] = arith.subi {{.*}}, %[[U]] : index
+// CHECK:   %[[BIAS:.*]] = arith.addi %[[V]], %c15
+// CHECK:   %[[U:.*]] = arith.andi %[[BIAS]], %c-16
+// CHECK:   %[[TSZ:.*]] = arith.subi %c128, %[[U]] : index
 // CHECK:   %[[TSV:.*]] = memref.subview %[[ALLOC]][%[[U]]] [%[[TSZ]]] [1]
 // CHECK:   linalg.fill ins({{.*}} : f16) outs(%[[TSV]] :
-// CHECK: }
-// CHECK: %[[T:.*]] = bufferization.to_tensor %[[ALLOC]] restrict writable : memref<128xf16>
-// CHECK: %[[NEED_HEAD:.*]] = arith.cmpi slt, %[[V]], %[[U]] : index
-// CHECK: scf.if %[[NEED_HEAD]] -> (tensor<128xf16>) {
-// CHECK:   tensor.extract_slice %[[T]][%[[V]]]
-// CHECK:   linalg.fill
-// CHECK:   tensor.insert_slice
+// CHECK: } {hivm.unlikely_condition}
+// CHECK: %[[T:.*]] = bufferization.to_tensor %[[ALLOC]] restrict writable
+// CHECK: scf.if %[[NOT_FULL]] -> (tensor<128xf16>) {
+// CHECK:   %[[REM:.*]] = arith.andi %[[V]], %c15
+// CHECK:   %[[NEED_HEAD:.*]] = arith.cmpi ne, %[[REM]], %c0
+// CHECK:   %[[HEAD:.*]] = scf.if %[[NEED_HEAD]] -> (tensor<128xf16>) {
+// CHECK:     %[[HBIAS:.*]] = arith.addi %[[V]], %c15
+// CHECK:     %[[END:.*]] = arith.andi %[[HBIAS]], %c-16
+// CHECK:     %[[HSZ:.*]] = arith.subi %[[END]], %[[V]] : index
+// CHECK:     tensor.extract_slice %[[T]][%[[V]]] [%[[HSZ]]] [1]
+// CHECK:     linalg.fill
+// CHECK:     tensor.insert_slice {{.*}} into %[[T]][%[[V]]] [%[[HSZ]]] [1]
+// CHECK:   } else {
+// CHECK:     scf.yield %[[T]] : tensor<128xf16>
+// CHECK:   } {hivm.unlikely_condition}
+// CHECK:   scf.yield %[[HEAD]] : tensor<128xf16>
 // CHECK: } else {
 // CHECK:   scf.yield %[[T]] : tensor<128xf16>
-// CHECK: }
-module attributes {hacc.target = #hacc.target<"Ascend910_9382">} {
+// CHECK: } {hivm.unlikely_condition}
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   tt.func public @_triton_1d_dynamic_masked_load(%in_ptr: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %out_ptr: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %n_cols: i32) {
     %other = arith.constant dense<-8.192000e+03> : tensor<128xf16>
     %offs = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
@@ -166,15 +182,20 @@ module attributes {hacc.target = #hacc.target<"Ascend910_9382">} {
 // 32B-aligned main-tail fill [32, 128) (parallel with MTE2), and post-copy
 // scalar UB fill for the <32B narrow head [20, 32) without extra UB buffers.
 // CHECK-LABEL: func.func @_triton_1d_static_unaligned_load
-// CHECK: %[[ALLOC_U:.*]] = memref.alloc() : memref<128xf16>
+// CHECK-DAG: %[[C20:.*]] = arith.constant 20 : index
+// CHECK-DAG: %[[C32:.*]] = arith.constant 32 : index
+// CHECK-DAG: %[[C1:.*]] = arith.constant 1 : index
+// CHECK-DAG: %[[ZERO:.*]] = arith.constant 0.000000e+00 : f16
+// CHECK-DAG: %[[ALLOC_U:.*]] = memref.alloc() : memref<128xf16>
 // CHECK: memref.copy
-// CHECK: linalg.fill ins({{.*}} : f16) outs({{.*}} : memref<96xf16, strided<[1], offset: 32>>)
-// CHECK: scf.for %[[IV:.*]] = {{.*}} to {{.*}} step {{.*}} {
-// CHECK:   memref.store {{.*}}, %[[ALLOC_U]][%[[IV]]] : memref<128xf16>
+// CHECK: linalg.fill ins(%[[ZERO]] : f16)
+// CHECK-SAME: outs({{.*}} : memref<96xf16, strided<[1], offset: 32>>)
+// CHECK: scf.for %[[IV:.*]] = %[[C20]] to %[[C32]] step %[[C1]] {
+// CHECK:   memref.store %[[ZERO]], %[[ALLOC_U]][%[[IV]]] : memref<128xf16>
 // CHECK: }
 // CHECK-NOT: tensor.extract_slice
 // CHECK: bufferization.to_tensor %[[ALLOC_U]] restrict writable : memref<128xf16>
-module attributes {hacc.target = #hacc.target<"Ascend910_9382">} {
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   tt.func public @_triton_1d_static_unaligned_load(%in_ptr: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %out_ptr: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {
     %other = arith.constant dense<0.000000e+00> : tensor<128xf16>
     %c20 = arith.constant dense<20> : tensor<128xi32>
@@ -214,6 +235,84 @@ module attributes {hacc.target = #hacc.target<"Ascend910_9382">} {
     %out_base = tt.splat %out_ptr : !tt.ptr<f16> -> tensor<128x!tt.ptr<f16>>
     %out_ptrs = tt.addptr %out_base, %offs : tensor<128x!tt.ptr<f16>>, tensor<128xi32>
     tt.store %out_ptrs, %sel : tensor<128x!tt.ptr<f16>>
+    tt.return
+  }
+}
+
+// -----
+
+// The valid prefix shrinks with the column offset.
+// CHECK-LABEL: func.func @_triton_1d_col_loop_skips_tail_fill
+// CHECK: scf.for
+// CHECK: scf.if
+// CHECK: linalg.fill
+// CHECK-SAME: outs({{.*}} : memref<128xf16>)
+// CHECK: memref.copy
+// CHECK-NOT: linalg.fill
+// CHECK-NOT: tensor.extract_slice
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+  tt.func public @_triton_1d_col_loop_skips_tail_fill(
+      %in: !tt.ptr<f16> {tt.divisibility = 16 : i32},
+      %out: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %n_cols: i32) {
+    %c0_i32 = arith.constant 0 : i32
+    %c128_i32 = arith.constant 128 : i32
+    %other = arith.constant dense<0.0> : tensor<128xf16>
+    %range = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
+    %n_splat = tt.splat %n_cols : i32 -> tensor<128xi32>
+    %src = tt.splat %in : !tt.ptr<f16> -> tensor<128x!tt.ptr<f16>>
+    %dst = tt.splat %out : !tt.ptr<f16> -> tensor<128x!tt.ptr<f16>>
+    scf.for %col_off = %c0_i32 to %n_cols step %c128_i32 : i32 {
+      %col_splat = tt.splat %col_off : i32 -> tensor<128xi32>
+      %offs = arith.addi %col_splat, %range : tensor<128xi32>
+      %mask = arith.cmpi slt, %offs, %n_splat : tensor<128xi32>
+      %ptr = tt.addptr %src, %offs : tensor<128x!tt.ptr<f16>>, tensor<128xi32>
+      %val = tt.load %ptr, %mask, %other : tensor<128x!tt.ptr<f16>>
+      %res = tt.addptr %dst, %offs : tensor<128x!tt.ptr<f16>>, tensor<128xi32>
+      tt.store %res, %val : tensor<128x!tt.ptr<f16>>
+    }
+    tt.return
+  }
+}
+
+// -----
+
+// Advancing the row pointer leaves the valid prefix unchanged.
+// CHECK-LABEL: func.func @_triton_1d_row_loop_keeps_tail_fill
+// CHECK: scf.for
+// CHECK-NOT: linalg.fill
+// CHECK: memref.copy
+// CHECK: arith.cmpi sle, {{.*}}, %c112
+// CHECK: %[[ROW_TAIL:.*]] = memref.subview
+// CHECK: linalg.fill ins({{.*}} : f16) outs(%[[ROW_TAIL]] :
+// CHECK: %[[ROW_SLICE:.*]] = tensor.extract_slice
+// CHECK: %[[ROW_HEAD:.*]] = linalg.fill ins({{.*}}) outs(%[[ROW_SLICE]] :
+// CHECK: tensor.insert_slice %[[ROW_HEAD]] into
+// CHECK: bufferization.materialize_in_destination
+// CHECK-NEXT: }
+// CHECK-NEXT: return
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+  tt.func public @_triton_1d_row_loop_keeps_tail_fill(
+      %in: !tt.ptr<f16> {tt.divisibility = 16 : i32},
+      %out: !tt.ptr<f16> {tt.divisibility = 16 : i32},
+      %n_cols: i32, %n_rows: i32) {
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %c128_i32 = arith.constant 128 : i32
+    %other = arith.constant dense<0.0> : tensor<128xf16>
+    %range = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
+    %n_splat = tt.splat %n_cols : i32 -> tensor<128xi32>
+    scf.for %row = %c0_i32 to %n_rows step %c1_i32 : i32 {
+      %row_off = arith.muli %row, %c128_i32 : i32
+      %ptr = tt.addptr %in, %row_off : !tt.ptr<f16>, i32
+      %src = tt.splat %ptr : !tt.ptr<f16> -> tensor<128x!tt.ptr<f16>>
+      %ptrs = tt.addptr %src, %range : tensor<128x!tt.ptr<f16>>, tensor<128xi32>
+      %mask = arith.cmpi slt, %range, %n_splat : tensor<128xi32>
+      %val = tt.load %ptrs, %mask, %other : tensor<128x!tt.ptr<f16>>
+      %out_ptr = tt.addptr %out, %row_off : !tt.ptr<f16>, i32
+      %dst = tt.splat %out_ptr : !tt.ptr<f16> -> tensor<128x!tt.ptr<f16>>
+      %res = tt.addptr %dst, %range : tensor<128x!tt.ptr<f16>>, tensor<128xi32>
+      tt.store %res, %val : tensor<128x!tt.ptr<f16>>
+    }
     tt.return
   }
 }
