@@ -1357,7 +1357,13 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
           makeStridedLinearLayoutMap(srcStrides, srcOffset,
                                      rewriter.getContext()));
       auto castOp = rewriter.create<memref::CastOp>(loc, castType, dstSubView);
-      if (deferredTailFillOther && hardwareRightPad)
+      // Skip the pad_const annotation when the hardware would not
+      // actually pad: statically aligned V (V % K == 0) yields
+      // rightPaddingNum = 0, so set_mov_pad_val would be dead work.
+      const bool hwPadNeeded =
+          hardwareRightPad &&
+          (dynamicTailFill || (tailFillStaticHeadEnd > tailFillStaticHeadStart));
+      if (deferredTailFillOther && hwPadNeeded)
         rewriter.create<annotation::MarkOp>(
             loc, allocOp, ValueRange{deferredTailFillOther},
             rewriter.getStrArrayAttr({"pad_const"}));
