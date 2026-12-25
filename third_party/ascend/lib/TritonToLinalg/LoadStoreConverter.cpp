@@ -541,6 +541,11 @@ static bool isAscend950Target(Operation *op) {
   return compileOn91095Flag;
 }
 
+static bool isExplicitAscend950Target(Operation *op) {
+  auto mod = op->getParentOfType<ModuleOp>();
+  return hacc::utils::hasTargetAttr(mod) && hacc::utils::isAscend910_95(mod);
+}
+
 // Peel shape-only wrappers and full inserts. A partial insert may leave a
 // different mask in the rest of the destination.
 static Value getMaskSource(Value mask) {
@@ -1223,6 +1228,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
   Value tensorOtherBase;
   Value deferredTailFillOther;
   bool dynamicTailFill = false;
+  bool hardwareRightPad = false;
   int64_t staticMainTailStart = 0;
   int64_t staticScalarHeadStart = 0;
   int64_t staticScalarHeadEnd = 0;
@@ -1248,8 +1254,17 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
           if (padded > 0 && elemBits >= 8 && (256 % elemBits) == 0) {
             const int64_t K = static_cast<int64_t>(256 / elemBits);
             const bool isAscend950 = isAscend950Target(op);
+            const bool isHwPadElemTy =
+                (elemTy.isInteger(8) || elemTy.isInteger(16) ||
+                 elemTy.isInteger(32) || elemTy.isF16() || elemTy.isBF16() ||
+                 elemTy.isF32()) &&
+                scalarOther.getType() == elemTy;
+            const bool canUseHwRightPad = isExplicitAscend950Target(op) &&
+                                          isHwPadElemTy && (padded % K == 0) &&
+                                          !ptrStrides.empty() &&
+                                          ptrStrides.back() == 1;
             auto cstV = getConstantIntValue(mstate.dims[0]);
-            // Only 950 benefits from splitting off an unaligned head.
+            // A loop-varying prefix prevents cross-iteration sync removal.
             bool supported =
                 cstV ? *cstV > 0 && *cstV < padded &&
                            (isAscend950 || *cstV % K == 0)
@@ -1266,8 +1281,16 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
               dynamicTailFill = !cstV;
               if (cstV) {
                 staticMainTailStart = llvm::alignTo(*cstV, K);
-                staticScalarHeadStart = *cstV;
-                staticScalarHeadEnd = std::min(staticMainTailStart, padded);
+                if (*cstV % K != 0) {
+                  if (canUseHwRightPad) {
+                    hardwareRightPad = true;
+                  } else {
+                    staticScalarHeadStart = *cstV;
+                    staticScalarHeadEnd = std::min(staticMainTailStart, padded);
+                  }
+                }
+              } else {
+                hardwareRightPad = canUseHwRightPad;
               }
             }
           }
@@ -1319,8 +1342,9 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
               loc, rewriter.create<arith::MaxSIOp>(loc, rawV, zeroIdx),
               paddedIdx);
         }
-        dynNotFull = rewriter.create<arith::CmpIOp>(
-            loc, arith::CmpIPredicate::slt, dynV, paddedIdx);
+        if (!hardwareRightPad)
+          dynNotFull = rewriter.create<arith::CmpIOp>(
+              loc, arith::CmpIPredicate::slt, dynV, paddedIdx);
         mstate.dims[0] = dynV;
       }
       memref::SubViewOp srcSubView = mstate.getSubview(ptr, loc, rewriter);
@@ -1333,6 +1357,10 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
           makeStridedLinearLayoutMap(srcStrides, srcOffset,
                                      rewriter.getContext()));
       auto castOp = rewriter.create<memref::CastOp>(loc, castType, dstSubView);
+      if (deferredTailFillOther && hardwareRightPad)
+        rewriter.create<annotation::MarkOp>(
+            loc, allocOp, ValueRange{deferredTailFillOther},
+            rewriter.getStrArrayAttr({"pad_const"}));
       auto copyOp = rewriter.create<memref::CopyOp>(loc, srcSubView, castOp);
       propagateWasBoolToInt8Attr(op.getOperation(), copyOp.getOperation(),
                                  rewriter);
@@ -1359,6 +1387,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
                                          mstate.dims, rewriter);
       deferredTailFillOther = Value{};
       dynamicTailFill = false;
+      hardwareRightPad = false;
     }
 
     if (mayImplicitTransposeWithLastAxis &&
@@ -1375,7 +1404,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
   }
 
   if (!tensorOtherBase) {
-    if (deferredTailFillOther && dynamicTailFill) {
+    if (deferredTailFillOther && dynamicTailFill && !hardwareRightPad) {
       return this->toTensorAndReplaceWithHeadTensorFill(
           op, tensorType, allocOp, deferredTailFillOther, dynV, dynNotFull,
           tailFillAlignK, tailFillPadded, mayImplicitTransposeWithLastAxis, loc,
